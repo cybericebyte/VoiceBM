@@ -1,0 +1,15 @@
+[Unit]
+Description=Voice Biometrics Audio HTTP Server
+After=network.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/usr/bin/python3 /home/user/voicebm/bin/audio_server.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

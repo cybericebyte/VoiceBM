@@ -68,20 +68,72 @@ Everything is optional. The two editions track their own release path
 
 ## Requirements
 
-**Compute baseline is CPU — no GPU or CUDA required.** VoiceBM is an orchestrator: it coordinates swappable components, none of which it depends on. Identity, passive, and ambient run on ONNX Runtime (sherpa-onnx) on CPU; the active path uses the ONNX ASR container; Emote (SER) pulls torch for FunASR/SenseVoice-Small but runs CPU-only (`device='cpu'`). No component touches CUDA or the GPU. GPU acceleration is an optional upgrade you wire into a component yourself — it is never assumed.
+**Compute baseline is CPU — no GPU or CUDA required.** VoiceBM is an orchestrator: it coordinates swappable components, none of which it depends on. Identity, VAD, and the passive path all run on ONNX Runtime (sherpa-onnx); the active path uses the ONNX ASR container. GPU acceleration is optional and opt-in.
 
-- Linux host with systemd (ARM64 or x86_64)
-- A Python environment for the dependencies — conda, a venv, or an interpreter you already manage. Conda is optional: it's a way to keep these deps off your base system if you want that, not a requirement.
-- `paho-mqtt` and `sherpa-onnx` available to that interpreter
-- [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) `nemo_en_titanet_small.onnx` speaker model
+- Linux host with systemd (ARM64 or x86_64) — **or** Docker, see below
+- A Python environment for the dependencies — conda, a venv, or an interpreter you already manage
+- `paho-mqtt`, `numpy` and `sherpa-onnx` available to that interpreter
+- A [sherpa-onnx speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) — the installer fetches `wespeaker_en_voxceleb_resnet34_LM.onnx` by default
 - [Wyoming ONNX ASR](https://github.com/rhasspy/wyoming-onnx-asr) running in Docker
 - MQTT broker (Mosquitto or compatible)
 - Home Assistant with MQTT integration enabled
-- FFmpeg (passive pipeline recorder)
+- FFmpeg (passive pipeline)
+
+### Choosing a speaker model
+
+Set `models.speaker_model` in `config.json`. All of these are ONNX and drop-in:
+
+| Model | Size | Notes |
+|---|---|---|
+| `wespeaker_en_voxceleb_resnet34_LM.onnx` | 27MB | **Default** — best accuracy/size tradeoff |
+| `wespeaker_en_voxceleb_resnet293_LM.onnx` | 114MB | Best English accuracy |
+| `wespeaker_en_voxceleb_CAM++_LM.onnx` | 29MB | |
+| `3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx` | 71MB | Strongest for Mandarin |
+| `nemo_en_titanet_small.onnx` | 40MB | VoiceBM's pre-2.1 default |
+
+> **Changing the speaker model invalidates your enrollment gallery.** Different
+> models produce unrelated embedding spaces, usually of different dimensions —
+> everyone has to be re-enrolled. VoiceBM detects the dimension change and
+> refuses to match rather than emitting nonsense identities, so a forgotten
+> re-enrol fails loudly instead of silently misidentifying people.
+
+The GPU is optional. If you have one, the component worth putting on it is **ASR**, not the embedder — with the model resident, embedding costs ~15ms per utterance on a Ryzen 5700, so the GPU buys nothing there. See [docker/README.md](docker/README.md) for the VRAM budget.
 
 ---
 
 ## Installation
+
+### Docker (recommended)
+
+```bash
+cd docker
+cp .env.example .env     # set MQTT_PASS
+docker compose up -d
+```
+
+GPU-accelerated ASR:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+```
+
+This brings up a complete stack: broker, ASR ([lmoe/wyoming-onnx-stt](https://github.com/lmoe/wyoming-onnx-stt)
+running Parakeet TDT 0.6B v3, unmodified), and VoiceBM.
+
+Then in Home Assistant:
+
+1. **MQTT** integration → point at the broker → the **Voice Biometrics** device appears
+2. **Wyoming Protocol** integration → `<host>:10300` → registers as `voicebm`
+3. Voice assistants → your pipeline → **Speech-to-text: `voicebm`**
+
+Home Assistant connects to VoiceBM's **Wyoming proxy**, which resolves identity
+(starting while you are still speaking), forwards the audio to the ASR
+unmodified, applies the transcript gate, and returns the result. HA sees an
+ordinary ASR service. Any Wyoming ASR can sit behind it.
+
+Full details in [docker/README.md](docker/README.md).
+
+### Host install (systemd)
 
 ```bash
 tar -xzf VoiceBM_v2.0_Complete.tar.gz
@@ -111,6 +163,11 @@ sources — a Pi or anything serving an RTSP audio stream, not a camera):
 sudo ./scripts/replicate_node.sh living
 sudo ./scripts/replicate_node.sh bedroom
 ```
+
+Each node runs one `node_agent.py` process: RTSP → VAD → embedding, all in
+memory. Segments are bounded by actual speech rather than a fixed timer, and
+audio is only written to disk once it has been embedded — so an empty room
+costs nothing.
 
 Verify:
 
@@ -216,13 +273,12 @@ the full list of breaking changes and migration steps.
     Voice satellite / assist audio                    RTSP audio node
             │                                               │
             ▼                                               ▼
-    Wyoming ONNX ASR (Docker)                         rec_node.sh      RTSP -> WAV
-    handler.py                                              │
-        │  ▲                                                ▼
-        ▼  │                                          vad_filter.py    drop non-speech
-    voicebm_stt_service.py                                  │
-       Sherpa embed                                         ▼
-            │                                         embed_node.sh    Sherpa embed
+    voicebm_wyoming_proxy.py                          node_agent.py
+      biopsy at 2s, gate                                ├─ ffmpeg -> PCM stream
+        │  ▲          └──> Wyoming ASR (stock)          ├─ VAD: speech-bounded
+        ▼  │                                            │        segments
+    voicebm_stt_service.py                              └─ Sherpa embed
+       Sherpa embed (resident)                                (resident)
             │                                               │
             └──────────►  ┌───────────────┐  ◄─────────────┘
               match /     │    GALLERY     │    match /
@@ -251,6 +307,34 @@ Identity primitives published per utterance:
 - `{person_id}/voice` — binary sensor (ON during utterance)
 - `voicebm/current_speaker` — display name of current enrollment-grade sample
 - `voicebm/pending_active` — buffer of recent unidentified utterances for review
+
+---
+
+## Home Assistant
+
+Discovery is automatic. Every service publishes retained
+`homeassistant/<component>/<id>/config` payloads on connect, so with the MQTT
+integration configured against the same broker the **Voice Biometrics** device
+appears on its own. Per-person entities appear as people are enrolled.
+
+Three things make that robust:
+
+- **Availability.** Each service publishes `online` to `voicebm/status/<role>`
+  and registers `offline` as its MQTT Last Will. Every discovery payload points
+  at it, so if a service dies its entities go *Unavailable* rather than sitting
+  on a stale retained value indefinitely.
+- **Birth message.** Services subscribe to `homeassistant/status` and republish
+  discovery and state when HA announces a restart.
+- **`off_delay` on the voice sensors.** The active path only ever publishes ON —
+  it has no way to know when someone stopped talking. HA clears the sensor
+  itself after 5s of no further ON.
+
+If entities do not appear, check the broker is the one HA uses, that discovery
+is enabled with the default `homeassistant` prefix, and:
+
+```bash
+mosquitto_sub -h <broker> -u <user> -P <pass> -t 'voicebm/status/#' -v
+```
 
 ---
 

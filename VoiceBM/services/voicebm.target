@@ -1,0 +1,21 @@
+[Unit]
+Description=Voice Biometrics System
+After=network.target mosquitto.service
+Wants=voicebm-stt.service
+Wants=voicebm-global-publisher.service
+Wants=voicebm-commands.service
+Wants=voicebm-cluster-publisher.service
+Wants=voicebm-enrollment-watcher.service
+Wants=voicebm-vad.service
+Wants=voicebm-retention.service
+Wants=voicebm-audio-server.service
+Wants=voicebm-dashboard.service
+Wants=voicebm-wav-http.service
+Wants=voicebm-stt-bridge.service
+Wants=stt-proxy.service
+Wants=voicebm-thing-engine.service
+Wants=voicebm-node-engine.service
+Wants=voicebm-ambient.service
+
+[Install]
+WantedBy=multi-user.target

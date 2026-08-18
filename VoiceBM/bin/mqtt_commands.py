@@ -12,8 +12,8 @@ import paho.mqtt.client as mqtt
 
 # MQTT Configuration (centralized)
 import sys
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 mqtt_config = get_mqtt_config()
 BROKER = mqtt_config['broker']
@@ -22,10 +22,10 @@ USER = mqtt_config['user']
 PASS = mqtt_config['password']
 
 # Base directories (room-agnostic)
-VOICEBM_BASE = "/home/user/voicebm"
-META_LAB = f"/home/user/voicebm/meta/labeled"
-ENROLL_DIR = f"/home/user/voicebm/enroll"
-THRESHOLD_FILE = "/home/user/voicebm/out/thresholds.json"
+VOICEBM_BASE = str(BASE_DIR)
+META_LAB = str(BASE_DIR / "meta" / "labeled")
+ENROLL_DIR = str(BASE_DIR / "enroll")
+THRESHOLD_FILE = str(BASE_DIR / "out" / "thresholds.json")
 DEFAULT_GALLERY_MAX = 0
 
 

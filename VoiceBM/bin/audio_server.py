@@ -11,8 +11,12 @@ import json
 from pathlib import Path
 from urllib.parse import unquote
 
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+
 # Load configuration
-CONFIG_FILE = "/home/user/voicebm/config.json"
+CONFIG_FILE = str(BASE_DIR / "config.json")
 try:
     with open(CONFIG_FILE, 'r') as f:
         config = json.load(f)
@@ -20,7 +24,7 @@ try:
 except:
     PORT = 9090  # Fallback
 
-BASE_DIR = "/home/user/voicebm"
+BASE_DIR = str(BASE_DIR)
 
 
 class VoiceBMHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):

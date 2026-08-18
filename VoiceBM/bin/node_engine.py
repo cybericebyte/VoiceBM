@@ -22,14 +22,15 @@ from pathlib import Path
 import paho.mqtt.client as mqtt
 
 # Load configuration
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+import os
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
-VOICEBM_BASE = Path("/home/user/voicebm")
+VOICEBM_BASE = BASE_DIR
 CONFIG_FILE = VOICEBM_BASE / "config.json"
 LOGS_DIR = VOICEBM_BASE / "logs"
 NODE_LOG = LOGS_DIR / "node_engine.log"

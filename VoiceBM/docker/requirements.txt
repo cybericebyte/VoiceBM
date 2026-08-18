@@ -1,0 +1,29 @@
+# VoiceBM container dependencies.
+#
+# sherpa-onnx is NOT pinned here — the Dockerfile installs the CPU or CUDA build
+# depending on the target, and they come from different indexes.
+#
+# Deliberately absent: torch. The VAD used to pull the whole of PyTorch in via
+# torch.hub to run a 2MB Silero ONNX graph; it now runs through sherpa-onnx,
+# which was already a dependency. That removes roughly 2GB from the image.
+
+paho-mqtt>=2.1.0
+numpy>=1.26,<3
+
+# Dashboard
+flask>=3.0
+flask-cors>=5.0
+
+# Enrollment watcher (inotify on the enroll/ tree)
+watchdog>=5.0
+
+# Wyoming proxy — speaks the protocol on both sides so the ASR container needs
+# no patching. This is what Home Assistant connects to.
+wyoming>=1.6
+
+# STT bridge (OpenAI-compatible endpoint)
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.9
+soundfile>=0.12
+requests>=2.32

@@ -1,47 +1,80 @@
 #!/usr/bin/python3
 """
 VoiceBM Emote Edition — pre-alpha
-SenseVoice emotion inference worker. Standalone, runs under vb Python.
-Per-call: loads model, runs inference, writes JSON result to output file, exits.
-Called by ser_infer.sh which is called by voicebm_emote.py thread.
+SenseVoice emotion inference worker.
 
-Usage: ser_worker.py --wav <path> --out <json_path>
+The model is loaded ONCE per process and cached (see _get_model), and
+voicebm_emote imports infer() directly rather than spawning this file.
+
+It previously ran strictly per-call: a fresh interpreter, a fresh ~1GB
+SenseVoiceSmall construction, one inference, exit — for EVERY utterance. That
+cost seconds of wall-clock and a large RAM spike on every single turn, to do a
+few hundred milliseconds of actual work.
+
+Still runs standalone for debugging one file:
+    ser_worker.py --wav <path> --out <json_path>
 
 Output JSON: {"emotion": "neutral", "scores": {"neutral": 0.72, "sad": 0.24, ...}}
 
-Scores are real normalized probabilities derived from CTC logits,
-not one-hot. Dominant emotion is the highest-scoring class.
+Scores are real normalized probabilities derived from CTC logits, not one-hot.
+Dominant emotion is the highest-scoring class.
 
 Real emotion classes (from model.emo_dict, unk excluded):
   happy, sad, angry, neutral
 """
 
-import sys
 import argparse
 import json
 import math
+import os
+import sys
+import threading
 
-MODEL_ID = 'FunAudioLLM/SenseVoiceSmall'
+MODEL_ID = os.environ.get('VOICEBM_SER_MODEL', 'FunAudioLLM/SenseVoiceSmall')
+SER_DEVICE = os.environ.get('VOICEBM_SER_DEVICE', 'cpu')
+
+_model = None
+_model_lock = threading.Lock()   # guards construction
+_infer_lock = threading.Lock()   # guards the model during inference
 
 
-def run_ser(wav_path, output_path):
-    try:
-        import torch
-        import soundfile as sf
-        from funasr import AutoModel
-        from funasr.utils.load_utils import load_audio_text_image_video, extract_fbank
+def _get_model():
+    """Build the SenseVoice model once per process and cache it.
 
-        # ── Load model ────────────────────────────────────────────────────
-        auto = AutoModel(
-            model=MODEL_ID,
-            hub='hf',
-            device='cpu',
-            disable_update=True,
-        )
-        m         = auto.model
-        tokenizer = auto.kwargs['tokenizer']
-        frontend  = auto.kwargs['frontend']
+    Double-checked under a lock: two concurrent utterances must build one
+    model, not two — building it twice would briefly hold ~2GB.
+    """
+    global _model
+    if _model is not None:
+        return _model
+    with _model_lock:
+        if _model is None:
+            from funasr import AutoModel
+            auto = AutoModel(
+                model=MODEL_ID,
+                hub='hf',
+                device=SER_DEVICE,
+                disable_update=True,
+            )
+            _model = (auto.model, auto.kwargs['tokenizer'], auto.kwargs['frontend'])
+            print(f"[ser_worker] model resident: {MODEL_ID} device={SER_DEVICE}",
+                  file=sys.stderr)
+    return _model
 
+
+def infer(wav_path):
+    """Run emotion inference on a WAV. Returns {'emotion': str, 'scores': dict}.
+
+    Raises on failure; the caller decides how loudly to complain.
+    """
+    import torch
+    from funasr.utils.load_utils import load_audio_text_image_video, extract_fbank
+
+    m, tokenizer, frontend = _get_model()
+
+    # The model is not safe to drive from several threads at once. Emote fires a
+    # thread per utterance, so serialize here.
+    with _infer_lock:
         # ── Prepare audio input ───────────────────────────────────────────
         audio_sample_list = load_audio_text_image_video(
             wav_path,
@@ -60,18 +93,18 @@ def run_ser(wav_path, output_path):
         # Prepend language, textnorm, and event+emotion query embeddings
         # exactly as the model expects before the encoder sees the audio.
         language_query = m.embed(
-            torch.LongTensor([[m.lid_dict['en']]]).to('cpu')
+            torch.LongTensor([[m.lid_dict['en']]]).to(SER_DEVICE)
         ).repeat(speech.size(0), 1, 1)
 
         textnorm_query = m.embed(
-            torch.LongTensor([[m.textnorm_dict['woitn']]]).to('cpu')
+            torch.LongTensor([[m.textnorm_dict['woitn']]]).to(SER_DEVICE)
         ).repeat(speech.size(0), 1, 1)
 
         speech = torch.cat((textnorm_query, speech), dim=1)
         speech_lengths += 1
 
         event_emo_query = m.embed(
-            torch.LongTensor([[1, 2]]).to('cpu')
+            torch.LongTensor([[1, 2]]).to(SER_DEVICE)
         ).repeat(speech.size(0), 1, 1)
 
         input_query = torch.cat((language_query, event_emo_query), dim=1)
@@ -108,13 +141,16 @@ def run_ser(wav_path, output_path):
         emotion = max(scores, key=scores.get)
 
         print(f"[ser_worker] emotion={emotion} scores={scores}", file=sys.stderr)
+        return {'emotion': emotion, 'scores': scores}
 
-        result = {'emotion': emotion, 'scores': scores}
+
+def run_ser(wav_path, output_path):
+    """Standalone entrypoint: infer and write the result JSON."""
+    try:
+        result = infer(wav_path)
         with open(output_path, 'w') as f:
             json.dump(result, f)
-
         return True
-
     except ImportError as e:
         print(f"ERROR: import failed: {e}", file=sys.stderr)
         return False
@@ -130,5 +166,4 @@ if __name__ == "__main__":
     parser.add_argument("--wav", required=True, help="Input WAV file")
     parser.add_argument("--out", required=True, help="Output JSON file")
     args = parser.parse_args()
-    success = run_ser(args.wav, args.out)
-    sys.exit(0 if success else 1)
+    sys.exit(0 if run_ser(args.wav, args.out) else 1)

@@ -1,0 +1,78 @@
+# VoiceBM -- politely decline unrecognised speakers.
+#
+# Paste into Settings > Automations & Scenes > Create Automation > Edit in YAML.
+#
+# HOW IT WORKS
+# ------------
+# Wyoming can only hand Home Assistant a TRANSCRIPT -- there is no "refuse this
+# request" in the protocol. So when VoiceBM cannot identify the speaker, the
+# proxy substitutes a sentinel phrase for the real transcript. This automation
+# matches that phrase and answers directly.
+#
+# Because a sentence trigger is matched BEFORE the fallback conversation agent,
+# the LLM is never invoked. That is the requirement: not "the agent declines",
+# but "the agent is never asked".
+#
+# DO NOT ADD CONDITIONS TO THIS AUTOMATION
+# ----------------------------------------
+# Home Assistant has a known behaviour where a sentence-triggered automation
+# whose conditions block it falls through to NEITHER the LLM nor the built-in
+# intents, and returns an empty response instead. The decision of whether to
+# decline is made in VoiceBM (voicebm.unknown_speaker_policy) and expressed in
+# the sentinel; keeping this automation unconditional avoids that trap entirely.
+#
+# Requires in VoiceBM config.json -> voicebm:
+#   "unknown_speaker_policy": "decline"
+
+alias: VoiceBM - decline unrecognised speaker
+description: >-
+  Answers unidentified speakers directly, without invoking the conversation
+  agent. Triggered by the sentinel phrase VoiceBM substitutes for the
+  transcript when it cannot tell who is speaking.
+mode: queued
+max: 10
+
+triggers:
+  - trigger: conversation
+    command:
+      # Must match voicebm.unknown_speaker_sentinel exactly.
+      - "voicebm unknown speaker"
+
+# No conditions. See the note above -- this is deliberate, not an oversight.
+
+actions:
+  - set_conversation_response: >-
+      Sorry, I don't recognise your voice, so I can't help with that.
+
+  # Optional: leave a breadcrumb so you can see who tried and when.
+  # - action: logbook.log
+  #   data:
+  #     name: VoiceBM
+  #     message: >-
+  #       Declined an unrecognised speaker (best match
+  #       {{ state_attr('sensor.voice_biometrics_active_identity', 'confidence')
+  #          | default('n/a') }}).
+
+---
+# ── Variant: decline, but offer a way in ────────────────────────────────────
+# Swap the response above for this if you would rather the assistant tell
+# people how to get enrolled rather than simply refusing.
+#
+#   set_conversation_response: >-
+#     Sorry, I don't recognise your voice. Ask Michael to enrol you and I'll
+#     be able to help next time.
+
+# ── Variant: notify when someone is turned away ─────────────────────────────
+# Separate automation, driven by the binary sensor rather than the sentence, so
+# it does not interfere with the conversation response above.
+#
+# alias: VoiceBM - notify on declined speaker
+# triggers:
+#   - trigger: state
+#     entity_id: binary_sensor.voice_biometrics_unknown_speaker_declined
+#     to: "on"
+# actions:
+#   - action: notify.mobile_app_your_phone
+#     data:
+#       title: Unrecognised voice
+#       message: Someone the system does not know tried to use the assistant.

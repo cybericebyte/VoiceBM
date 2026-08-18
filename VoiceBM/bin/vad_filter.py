@@ -21,20 +21,26 @@ import sys
 import time
 import json
 import wave
-import torch
 import logging
 import threading
 from pathlib import Path
 
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import (
+    BASE_DIR,
+    get_mqtt_config,
+    attach_availability,
+    publish_online,
+    discovery_defaults,
+)
+import voicebm_models
 
 # Configuration
-RECORDINGS_BASE = Path("/home/user/voicebm/recordings")
-EMBEDDINGS_BASE = Path("/home/user/voicebm/embeddings")
-LOG_FILE = Path("/home/user/voicebm/meta/vad_filter.log")
-STATS_FILE = Path("/home/user/voicebm/meta/vad_stats.json")
-CONFIG_FILE = "/home/user/voicebm/config.json"
+RECORDINGS_BASE = (BASE_DIR / "recordings")
+EMBEDDINGS_BASE = (BASE_DIR / "embeddings")
+LOG_FILE = (BASE_DIR / "meta" / "vad_filter.log")
+STATS_FILE = (BASE_DIR / "meta" / "vad_stats.json")
+CONFIG_FILE = str(BASE_DIR / "config.json")
 
 # VAD threshold defaults (overridden by config.json -> vad)
 DEFAULTS = {
@@ -112,6 +118,8 @@ def start_mqtt():
                 logging.warning(f"VAD MQTT connect failed: {reason_code}")
                 return
             logging.info("VAD MQTT connected")
+            publish_online(client, "vad")
+            client.subscribe("homeassistant/status", qos=1)
 
             device = {
                 "identifiers": ["voicebm"],
@@ -135,6 +143,7 @@ def start_mqtt():
                     "mode": "slider",
                     "icon": "mdi:tune-variant",
                     "device": device,
+                    **discovery_defaults("vad"),
                 }
                 client.publish(f"{DISCOVERY_PREFIX}/number/voicebm_vad_{key}/config",
                                json.dumps(config), qos=1, retain=True)
@@ -164,6 +173,7 @@ def start_mqtt():
         client.username_pw_set(mc['user'], mc['password'])
         client.on_connect = on_connect
         client.on_message = on_message
+        attach_availability(client, "vad")  # before connect — rides the CONNECT packet
         client.connect(mc['broker'], mc['port'], 60)
         client.loop_start()
         return client
@@ -173,21 +183,16 @@ def start_mqtt():
         return None
 
 
-# Load Silero VAD model
-logging.info("Loading Silero VAD model...")
-model = None
-get_speech_timestamps = None
-read_audio = None
-
+# Load Silero VAD via sherpa-onnx.
+#
+# This previously used torch.hub.load('snakers4/silero-vad', onnx=True), which
+# meant installing ~2GB of PyTorch — and reaching out to GitHub on first run, in
+# a service that advertises itself as fully offline — purely to run a 2MB ONNX
+# graph through an ONNX runtime the process had already loaded for sherpa.
+logging.info("Loading Silero VAD (sherpa-onnx)...")
 try:
-    model, utils = torch.hub.load(
-        repo_or_dir='snakers4/silero-vad',
-        model='silero_vad',
-        force_reload=False,
-        onnx=True
-    )
-    (get_speech_timestamps, _, read_audio, _, _) = utils
-    logging.info("Silero VAD model loaded successfully")
+    voicebm_models.get_vad()
+    logging.info("Silero VAD loaded successfully")
 except Exception as e:
     logging.error(f"Failed to load Silero VAD: {e}")
     sys.exit(1)
@@ -239,27 +244,15 @@ def has_sufficient_speech(wav_path):
             min_speech_ratio    = THR["min_speech_ratio"]
             min_speech_duration = THR["min_speech_duration"]
 
-        # Read audio (Silero expects 16kHz)
-        wav = read_audio(str(wav_path), sampling_rate=16000)
-        total_duration = len(wav) / 16000.0
+        # Keep the live HA slider effective — rebuilds the detector only when
+        # the value actually changed.
+        voicebm_models.set_vad_threshold(speech_threshold)
 
-        # Get speech timestamps
-        speech_timestamps = get_speech_timestamps(
-            wav,
-            model,
-            threshold=speech_threshold,
-            sampling_rate=16000,
-            return_seconds=True
-        )
+        rate, wav = voicebm_models.load_wav_f32(wav_path)
+        speech_duration, total_duration = voicebm_models.speech_stats(wav, rate)
 
-        if not speech_timestamps:
+        if speech_duration <= 0.0:
             return False, 0.0, total_duration
-
-        # Calculate total speech duration
-        speech_duration = sum(
-            segment['end'] - segment['start']
-            for segment in speech_timestamps
-        )
 
         # Apply thresholds
         speech_ratio = speech_duration / total_duration if total_duration > 0 else 0

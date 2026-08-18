@@ -1,0 +1,28 @@
+[Unit]
+# Legacy file-based VAD filter.
+#
+# Only needed if something still writes fixed-length WAV segments into
+# recordings/. The passive path no longer does — node_agent.py runs VAD inline
+# on the RTSP stream and only writes speech it has already embedded, so on a
+# current install this service has nothing to do.
+#
+# Left enabled by default so an upgrade from a v2.0 install keeps processing
+# whatever backlog is on disk. Once recordings/ drains, disable it:
+#   sudo systemctl disable --now voicebm-vad.service
+Description=VoiceBM VAD Filter (legacy file-based passive path)
+After=network.target mosquitto.service
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/home/user/miniforge3/envs/vb/bin/python /home/user/voicebm/bin/vad_filter.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=voicebm.target

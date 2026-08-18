@@ -1,0 +1,19 @@
+[Unit]
+Description=Voice Biometrics STT Analysis Service
+After=network.target mosquitto.service
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+Environment=VOICEBM_ROLE=analyzer
+ExecStart=/home/user/miniforge3/envs/vb/bin/python3 /home/user/voicebm/bin/voicebm_stt_service.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=voicebm.target

@@ -29,8 +29,8 @@ from pathlib import Path
 
 # MQTT Configuration (centralized)
 import sys
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 if len(sys.argv) < 2:
     print("Usage: publish_identity_node.py <node_id>")
@@ -44,7 +44,7 @@ PORT = mqtt_config['port']
 USER = mqtt_config['user']
 PASS = mqtt_config['password']
 
-CONFIG_FILE = "/home/user/voicebm/config.json"
+CONFIG_FILE = str(BASE_DIR / "config.json")
 
 
 def _node_meta():
@@ -65,15 +65,15 @@ def _node_meta():
 FRIENDLY, AUDIO_BASE_URL = _node_meta()
 NICE = ROOM.replace('_', ' ').title()   # entity display style, e.g. "Living"
 
-LOGS_FILE = "/home/user/voicebm/meta/logs.jsonl"  # JSONL event log
+LOGS_FILE = str(BASE_DIR / "meta" / "logs.jsonl")  # JSONL event log
 EMB_DIR = f"/home/user/voicebm/embeddings/{ROOM}"
-ENROLL_DIR = "/home/user/voicebm/enroll"
-THR = "/home/user/voicebm/out/thresholds.json"
+ENROLL_DIR = str(BASE_DIR / "enroll")
+THR = str(BASE_DIR / "out" / "thresholds.json")
 TOPIC = f"voicebm/{ROOM}/identity"
 PERSON_ID_TOPIC = f"voicebm/{ROOM}/person_id"
 CURRENT_EVENT_TOPIC = f"voicebm/{ROOM}/current_event"
 PROCESSED_FILE = f"/home/user/voicebm/meta/processed_publisher_{ROOM}.txt"
-META_LAB = "/home/user/voicebm/meta/labeled"
+META_LAB = str(BASE_DIR / "meta" / "labeled")
 
 # Tracking file for first-run detection (per-room)
 DISCOVERY_INITIALIZED_FILE = f"/home/user/voicebm/meta/discovery_initialized_{ROOM}"
@@ -464,7 +464,7 @@ def main():
             new_threshold = float(msg.payload.decode('utf-8'))
             print(f"Threshold update: {new_threshold:.2f}")
 
-            thr_path = "/home/user/voicebm/out/thresholds.json"
+            thr_path = str(BASE_DIR / "out" / "thresholds.json")
 
             try:
                 with open(thr_path, 'r') as f:

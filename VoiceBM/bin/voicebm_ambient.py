@@ -54,8 +54,8 @@ import torch
 from transformers import AutoFeatureExtractor, ASTForAudioClassification
 import paho.mqtt.client as mqtt
 
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 # ── Ambient soft hooks — passive context (identity + emote) ─────────────────
 # Plug-in contract: voicebm_ambient_hooks.py present in bin/ -> active.
@@ -72,9 +72,9 @@ except Exception as _hook_err:
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
-CONFIG_FILE = '/home/user/voicebm/config.json'
+CONFIG_FILE = str(BASE_DIR / "config.json")
 MODEL_NAME  = 'MIT/ast-finetuned-audioset-10-10-0.4593'
-PASSIVE_REC_BASE = '/home/user/voicebm/recordings'
+PASSIVE_REC_BASE = str(BASE_DIR / "recordings")
 
 # System control topics
 TOPIC_ENABLED         = 'voicebm/ambient/enabled'

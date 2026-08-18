@@ -1,0 +1,18 @@
+[Unit]
+Description=VoiceBM WAV HTTP (8000)
+After=network-online.target
+Wants=network-online.target
+PartOf=voicebm.target
+
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=VOICEBM_BASE=/home/user/voicebm/recordings
+ExecStart=/usr/bin/python3 -m http.server 8000 --bind 0.0.0.0 --directory /home/user/voicebm/recordings
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

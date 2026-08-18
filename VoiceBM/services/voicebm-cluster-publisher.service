@@ -1,0 +1,19 @@
+[Unit]
+Description=VoiceBM Cluster Publisher
+After=network-online.target
+Wants=network-online.target
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/home/user/miniforge3/envs/vb/bin/python3 /home/user/voicebm/bin/cluster_publisher.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

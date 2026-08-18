@@ -1,0 +1,17 @@
+[Unit]
+Description=VoiceBM Web Dashboard
+After=network.target mosquitto.service
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/usr/bin/python3 /home/user/voicebm/voicebm_dashboard.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

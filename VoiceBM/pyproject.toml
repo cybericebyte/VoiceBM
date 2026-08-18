@@ -1,0 +1,36 @@
+[project]
+name = "voicebm"
+version = "2.1.0"
+description = "Local, open-source voice biometrics. Resolves speaker identity from live audio and publishes over MQTT."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "David M. Dryver Sr." }]
+
+# Core: what identity resolution actually needs. Note the absence of torch —
+# the VAD runs through sherpa-onnx, which was already a dependency.
+dependencies = [
+    "paho-mqtt>=2.1.0",
+    "numpy>=1.26,<3",
+    "sherpa-onnx>=1.13.0",
+]
+
+[project.optional-dependencies]
+dashboard = ["flask>=3.0", "flask-cors>=5.0"]
+bridge = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "python-multipart>=0.0.9",
+          "soundfile>=0.12", "requests>=2.32"]
+enrollment = ["watchdog>=5.0"]
+
+# Add-ons. Both pull PyTorch (~2GB) and neither is required for identity.
+ambient = ["torch>=2.4", "transformers>=4.44"]
+emote = ["torch>=2.4", "funasr>=1.1", "soundfile>=0.12"]
+
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Repository = "https://github.com/cybericebyte/VoiceBM"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Services print banners on import; -q keeps the signal visible.
+addopts = "-q"

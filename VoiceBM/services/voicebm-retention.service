@@ -1,0 +1,19 @@
+[Unit]
+Description=VoiceBM Retention
+After=voicebm-recorder.service
+Wants=voicebm-recorder.service
+PartOf=voicebm.target
+
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=PYTHONUNBUFFERED=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/usr/bin/python3 /home/user/voicebm/bin/retention.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -30,8 +30,15 @@ import subprocess
 import tempfile
 import threading
 
-SER_SCRIPT = "/home/user/voicebm/bin/ser_infer.sh"
-CONFIG_FILE = "/home/user/voicebm/config.json"
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, discovery_defaults
+
+# Emote rides the analyzer process, so its entities track the analyzer.
+_AVAILABILITY = discovery_defaults("analyzer")
+
+SER_SCRIPT = str(BASE_DIR / "bin" / "ser_infer.sh")
+CONFIG_FILE = str(BASE_DIR / "config.json")
 
 
 def _emote_config():
@@ -69,6 +76,7 @@ def publish_emote_discovery(client):
         "state_topic": "voicebm/emote/state",
         "icon": "mdi:emoticon-outline",
         "device": DEVICE,
+        **_AVAILABILITY,
     }
     client.publish(
         f"{DISCOVERY_PREFIX}/sensor/voicebm_emote_state/config",
@@ -85,6 +93,7 @@ def publish_emote_discovery(client):
         "json_attributes_topic": "voicebm/emote/scores",
         "icon": "mdi:chart-bar",
         "device": DEVICE,
+        **_AVAILABILITY,
     }
     client.publish(
         f"{DISCOVERY_PREFIX}/sensor/voicebm_emote_scores/config",
@@ -94,6 +103,58 @@ def publish_emote_discovery(client):
     )
 
     print("[emote] Published MQTT discovery: Emote State, Emote Scores")
+
+
+def _run_ser(audio_path):
+    """Resolve emotion for one clip. Returns the result dict, or None.
+
+    Prefers in-process inference against the resident SenseVoice model. The
+    subprocess path is kept as a fallback for an install where ser_worker
+    cannot be imported (a separate interpreter owning the torch/funasr deps,
+    which is a legitimate way to keep ~2GB out of the main service).
+
+    In-process matters here: SenseVoiceSmall used to be rebuilt from scratch on
+    every single utterance — seconds of wall-clock and a ~1GB RAM spike per turn.
+    """
+    try:
+        import ser_worker
+        return ser_worker.infer(audio_path)
+    except ImportError:
+        pass  # fall through to the subprocess path
+    except Exception as e:
+        print(f"[emote] in-process SER failed ({e}) — trying worker script")
+
+    ser_script, ser_timeout = _emote_config()
+    if not os.path.exists(ser_script):
+        print(f"[emote] no SER worker available (tried import, and {ser_script})")
+        return None
+
+    result_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as tmp:
+            result_path = tmp.name
+
+        result = subprocess.run(
+            [ser_script, audio_path, result_path],
+            capture_output=True, text=True, timeout=ser_timeout,
+        )
+        if result.returncode != 0:
+            print(f"[emote] SER script failed (rc={result.returncode}): "
+                  f"{result.stderr.strip()}")
+            return None
+
+        with open(result_path, 'r') as f:
+            return json.load(f)
+
+    except subprocess.TimeoutExpired:
+        print("[emote] SER timed out — skipping")
+        return None
+    finally:
+        if result_path:
+            try:
+                os.unlink(result_path)
+            except OSError:
+                pass
 
 
 def run_emote(audio_path, client):
@@ -109,26 +170,10 @@ def run_emote(audio_path, client):
     """
 
     def _infer():
-        result_path = None
         try:
-            ser_script, ser_timeout = _emote_config()
-
-            with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as tmp:
-                result_path = tmp.name
-
-            result = subprocess.run(
-                [ser_script, audio_path, result_path],
-                capture_output=True,
-                text=True,
-                timeout=ser_timeout,
-            )
-
-            if result.returncode != 0:
-                print(f"[emote] SER script failed (rc={result.returncode}): {result.stderr.strip()}")
+            data = _run_ser(audio_path)
+            if data is None:
                 return
-
-            with open(result_path, 'r') as f:
-                data = json.load(f)
 
             emotion = data.get('emotion', 'unknown')
             scores = data.get('scores', {})
@@ -138,15 +183,7 @@ def run_emote(audio_path, client):
 
             print(f"[emote] state={emotion}")
 
-        except subprocess.TimeoutExpired:
-            print("[emote] SER timed out — skipping")
         except Exception as e:
             print(f"[emote] Failed: {e}")
-        finally:
-            if result_path:
-                try:
-                    os.unlink(result_path)
-                except OSError:
-                    pass
 
     threading.Thread(target=_infer, daemon=True).start()

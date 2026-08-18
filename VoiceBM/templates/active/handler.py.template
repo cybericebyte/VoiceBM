@@ -50,7 +50,14 @@ MQTT_BROKER = os.getenv('MQTT_BROKER', '@@MQTT_BROKER@@')
 MQTT_PORT = int(os.getenv('MQTT_PORT', '@@MQTT_PORT@@'))
 MQTT_USER = os.getenv('MQTT_USER', '@@MQTT_USER@@')
 MQTT_PASS = os.getenv('MQTT_PASS', '@@MQTT_PASS@@')
-SHARED_AUDIO_DIR = "/opt/voicebm/stt_requests"
+# The ASR container and the VoiceBM analyzer share a volume, but each sees it at
+# its own mount point. The handler writes audio at SHARED_AUDIO_DIR (its own
+# view) and tells the analyzer where to find it using VB_HOST_AUDIO_DIR (the
+# analyzer's view). These used to be hardcoded to /opt/voicebm and
+# /home/user/voicebm, which only held for the systemd install — under Docker the
+# analyzer sees the volume at /data and the path never resolved.
+SHARED_AUDIO_DIR = os.getenv("VB_SHARED_AUDIO_DIR", "/opt/voicebm/stt_requests")
+VB_HOST_AUDIO_DIR = os.getenv("VB_HOST_AUDIO_DIR", "/home/user/voicebm/stt_requests")
 VB_REQUEST_TOPIC = "voicebm/stt/analyze_request"
 VB_RESPONSE_TOPIC = "voicebm/stt/analyze_response"
 ANALYSIS_TIMEOUT = 20  # seconds to wait for voice biometrics response
@@ -405,7 +412,7 @@ class NemoAsrEventHandler(AsyncEventHandler):
                 shared_audio_path = os.path.join(SHARED_AUDIO_DIR, shared_audio_filename)
                 
                 shutil.copy2(self._wav_path, shared_audio_path)
-                host_audio_path = f"/home/user/voicebm/stt_requests/{shared_audio_filename}"
+                host_audio_path = os.path.join(VB_HOST_AUDIO_DIR, shared_audio_filename)
                 
                 mqtt_request_start = time.time()
                 _LOGGER.info(f"[TIMING] Requesting VoiceBM analysis via MQTT... (t={mqtt_request_start:.3f})")
@@ -587,7 +594,9 @@ class NemoAsrEventHandler(AsyncEventHandler):
             self._biopsy_wav_file.close()
             self._biopsy_wav_file = None
             
-            host_biopsy_path = self._biopsy_wav_path.replace("/opt/voicebm", "/home/user/voicebm")
+            host_biopsy_path = os.path.join(
+                VB_HOST_AUDIO_DIR, os.path.basename(self._biopsy_wav_path)
+            )
             
             # Send biopsy request via standard connection to correct path
             biopsy_request = {

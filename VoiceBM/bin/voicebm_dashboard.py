@@ -20,9 +20,11 @@ import paho.mqtt.publish as mqtt_publish
 
 # VoiceBM config helpers — config.json is the single source of truth for the
 # ID Injection and Transcript Preferred switches. Both dashboard and HA read/write it.
-sys.path.insert(0, "/home/user/voicebm")
-sys.path.insert(0, "/home/user/voicebm/bin")
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+sys.path.insert(0, os.path.join(
+    os.environ.get("VOICEBM_BASE", "/home/user/voicebm"), "bin"))
 from voicebm_config import (
+    BASE_DIR,
     get_mqtt_config,
     get_inject_identity,
     get_transcript_preferred,
@@ -33,7 +35,7 @@ app = Flask(__name__)
 CORS(app)
 
 # Configuration
-VOICEBM_BASE = "/home/user/voicebm"
+VOICEBM_BASE = str(BASE_DIR)
 META_DIR = f"{VOICEBM_BASE}/meta"
 ENROLL_DIR = f"{VOICEBM_BASE}/enroll"
 PENDING_RECORDINGS = f"{VOICEBM_BASE}/pending_active/recordings"

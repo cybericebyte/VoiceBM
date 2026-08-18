@@ -1,0 +1,22 @@
+[Unit]
+Description=VoiceBM Ambient Edition - Audio Event Detection
+After=network-online.target voicebm-global-publisher.service
+Wants=network-online.target
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+ExecStart=/home/user/miniforge3/envs/vb/bin/python3 /home/user/voicebm/bin/voicebm_ambient.py
+Restart=always
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+StandardOutput=journal
+
+[Install]
+WantedBy=voicebm.target

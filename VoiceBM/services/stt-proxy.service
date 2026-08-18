@@ -1,0 +1,16 @@
+# /etc/systemd/system/stt-proxy.service
+[Unit]
+Description=OpenAI-compatible STT proxy
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stt_proxy
+Environment=DEFAULT_MODEL=quartznet
+Environment=VOICEBM_BASE=/home/user/voicebm
+ExecStart=/opt/stt_proxy/.venv/bin/uvicorn proxy:app --host 127.0.0.1 --port 7077 --log-level debug
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+

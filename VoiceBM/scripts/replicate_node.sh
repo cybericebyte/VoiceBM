@@ -12,18 +12,17 @@
 #   - Does NOT generate per-room script copies. Instead it creates THREE
 #     systemd services that each invoke the shared, parameterized live
 #     scripts with the node id:
-#         voicebm-recorder-{node}   -> rec_node.sh   {node}
-#         voicebm-embedder-{node}   -> embed_node.sh {node}
+#         voicebm-node-{node}       -> node_agent.py            {node}
 #         voicebm-publisher-{node}  -> publish_identity_node.py {node}
-#   - Adds all three to voicebm.target and starts them.
+#   - Adds both to voicebm.target and starts them.
+#   - Retires the superseded voicebm-recorder-{node} / voicebm-embedder-{node}
+#     units if an older install left them behind.
 #
 # Global services (vad_filter, cluster_publisher, global publisher, retention)
 # are single instances installed by the global deploy — not per node.
 #
-# NOTE: the per-node unit stanzas below are built from the canonical recorder
-# service pattern plus each script's own runtime needs (recorder/embedder run
-# their env inside the shell script; the publisher is a .py launched with the
-# resolved env interpreter). If your live units differ, adjust the heredocs.
+# NOTE: both per-node units are plain Python entrypoints launched with the
+# resolved interpreter. If your live units differ, adjust the heredocs.
 # ============================================================================
 
 set -euo pipefail
@@ -101,10 +100,20 @@ chown -R "${INSTALL_USER}:${INSTALL_USER}" "${VOICEBM_BASE}/recordings/${NODE}" 
 echo -e "${GREEN}✓${NC} ${VOICEBM_BASE}/recordings/${NODE}/  +  embeddings/${NODE}/\n"
 
 # --- Service writers (shared stanza, per-role ExecStart) ---
-write_recorder_service() {
-  cat > "${SYSTEMD_DIR}/voicebm-recorder-${NODE}.service" << SVC
+# One agent replaces the old recorder + embedder pair.
+#
+# Previously: rec_node.sh wrote fixed 6-second ffmpeg segments to disk, and
+# embed_node.sh polled that directory every 2 seconds and spawned a fresh
+# Python + ONNX session per file. That cut utterances mid-word (a speaker
+# embedder's worst input), wrote an empty room to disk 600 times an hour just
+# to delete it again, and paid ~250ms of process startup per embedding.
+#
+# node_agent.py streams RTSP through a resident VAD and embeds speech-bounded
+# segments in-process. See bin/node_agent.py.
+write_agent_service() {
+  cat > "${SYSTEMD_DIR}/voicebm-node-${NODE}.service" << SVC
 [Unit]
-Description=VoiceBM Recorder (${NODE})
+Description=VoiceBM Node Agent (${NODE})
 After=network-online.target
 Wants=network-online.target
 PartOf=voicebm.target
@@ -113,34 +122,28 @@ PartOf=voicebm.target
 Type=simple
 User=${INSTALL_USER}
 WorkingDirectory=${VOICEBM_BASE}
-ExecStart=/usr/bin/env bash ${BIN_DIR}/rec_node.sh ${NODE}
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+Environment=VOICEBM_BASE=${VOICEBM_BASE}
+ExecStart=${PYTHON_BIN} ${BIN_DIR}/node_agent.py ${NODE}
 Restart=always
-RestartSec=2
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 SVC
 }
 
-write_embedder_service() {
-  cat > "${SYSTEMD_DIR}/voicebm-embedder-${NODE}.service" << SVC
-[Unit]
-Description=VoiceBM Embedder (${NODE})
-After=network-online.target
-Wants=network-online.target
-PartOf=voicebm.target
-
-[Service]
-Type=simple
-User=${INSTALL_USER}
-WorkingDirectory=${VOICEBM_BASE}
-ExecStart=/usr/bin/env bash ${BIN_DIR}/embed_node.sh ${NODE}
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-SVC
+# Retire the units this replaces, so an upgrade doesn't leave the old
+# fixed-segment recorder running alongside the agent and double-writing.
+retire_legacy_node_services() {
+  for legacy in "voicebm-recorder-${NODE}" "voicebm-embedder-${NODE}"; do
+    if [[ -f "${SYSTEMD_DIR}/${legacy}.service" ]]; then
+      echo -e "${YELLOW}→${NC} retiring superseded unit ${legacy}.service"
+      systemctl disable --now "${legacy}.service" >/dev/null 2>&1 || true
+      rm -f "${SYSTEMD_DIR}/${legacy}.service"
+    fi
+  done
 }
 
 write_publisher_service() {
@@ -166,11 +169,10 @@ SVC
 }
 
 echo -e "${YELLOW}→${NC} Writing systemd services..."
-write_recorder_service
-write_embedder_service
+retire_legacy_node_services
+write_agent_service
 write_publisher_service
-echo -e "${GREEN}✓${NC} voicebm-recorder-${NODE}.service"
-echo -e "${GREEN}✓${NC} voicebm-embedder-${NODE}.service"
+echo -e "${GREEN}✓${NC} voicebm-node-${NODE}.service"
 echo -e "${GREEN}✓${NC} voicebm-publisher-${NODE}.service\n"
 
 # Update voicebm.target (must already exist — global deploy creates it)
@@ -196,9 +198,8 @@ add_to_target() {
   echo -e "${GREEN}✓${NC} added ${svc}"
 }
 
-for role in recorder embedder publisher; do
-  add_to_target "voicebm-${role}-${NODE}.service"
-done
+add_to_target "voicebm-node-${NODE}.service"
+add_to_target "voicebm-publisher-${NODE}.service"
 echo
 
 echo -e "${YELLOW}→${NC} Reloading systemd..."
@@ -207,8 +208,7 @@ echo -e "${GREEN}✓${NC} reloaded\n"
 
 echo -e "${YELLOW}→${NC} Enabling + starting services..."
 fail=0
-for role in recorder embedder publisher; do
-  svc="voicebm-${role}-${NODE}.service"
+for svc in "voicebm-node-${NODE}.service" "voicebm-publisher-${NODE}.service"; do
   systemctl enable "$svc" >/dev/null 2>&1 || true
   systemctl start "$svc" || true
   sleep 1
@@ -223,11 +223,10 @@ echo
 
 echo -e "${BLUE}========================================${NC}"
 if [[ $fail -eq 0 ]]; then
-  echo -e "${GREEN}✓ Node '${NODE}' replicated — recorder + embedder + publisher up${NC}"
+  echo -e "${GREEN}✓ Node '${NODE}' replicated — agent + publisher up${NC}"
 else
   echo -e "${YELLOW}Node '${NODE}' created, but one or more services need attention${NC}"
 fi
 echo -e "${BLUE}========================================${NC}"
-echo -e "  Recorder:  ${BLUE}sudo systemctl status voicebm-recorder-${NODE}${NC}"
-echo -e "  Embedder:  ${BLUE}sudo systemctl status voicebm-embedder-${NODE}${NC}"
+echo -e "  Agent:     ${BLUE}sudo systemctl status voicebm-node-${NODE}${NC}"
 echo -e "  Publisher: ${BLUE}sudo systemctl status voicebm-publisher-${NODE}${NC}\n"

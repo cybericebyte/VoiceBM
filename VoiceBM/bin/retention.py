@@ -19,9 +19,13 @@ import time
 import datetime
 import pathlib
 
-CONFIG_FILE = "/home/user/voicebm/config.json"
-META_LAB    = "/home/user/voicebm/meta/labeled"
-ENROLL_DIR  = "/home/user/voicebm/enroll"
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+
+CONFIG_FILE = str(BASE_DIR / "config.json")
+META_LAB    = str(BASE_DIR / "meta" / "labeled")
+ENROLL_DIR  = str(BASE_DIR / "enroll")
 
 RETENTION_SECONDS = 3 * 24 * 3600  # 3 days
 MAX_FILES         = 5000            # volume cap per room — matches recorder safety limit
@@ -43,7 +47,7 @@ def get_passive_rooms(config):
 
 
 def get_voicebm_base(config):
-    return config.get("paths", {}).get("voicebm_base", "/home/user/voicebm")
+    return config.get("paths", {}).get("voicebm_base", str(BASE_DIR))
 
 
 def now():

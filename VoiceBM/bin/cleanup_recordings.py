@@ -25,7 +25,11 @@ import json
 import datetime
 from pathlib import Path
 
-ENROLL_DIR = "/home/user/voicebm/enroll"
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+
+ENROLL_DIR = str(BASE_DIR / "enroll")
 
 
 def cleanup_expired_recordings():

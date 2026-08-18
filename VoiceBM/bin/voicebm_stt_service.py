@@ -21,10 +21,12 @@ CRITICAL FIX APPLIED:
 import os
 import json
 import time
+import wave
 import shutil
-import subprocess
 import tempfile
 import datetime
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 import paho.mqtt.client as mqtt
@@ -32,8 +34,96 @@ import paho.mqtt.client as mqtt
 # Configuration
 # MQTT Configuration (centralized)
 import sys
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config, update_voicebm_config_key
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+from voicebm_config import (
+    get_mqtt_config,
+    CONFIG_FILE,
+    update_voicebm_config_key,
+    attach_availability,
+    publish_online,
+    discovery_defaults,
+    get_auto_enroll_config,
+    get_training_mode,
+    get_greet_config,
+    BASE_DIR,
+)
+import voicebm_models
+
+# ── role ────────────────────────────────────────────────────────────────────
+# One module, two deployments. voicebm-stt.service runs it as the ANALYZER
+# (owns the embedding pipeline, the enrollment gallery and every command that
+# mutates it); voicebm-global-publisher.service runs the same file as the
+# PUBLISHER (owns the global switches and the always-on identity topics).
+#
+# Before this split there were two 2000-line near-copies of this file, both
+# enabled, both subscribed to the same command topics — so one "Enroll" press
+# in Home Assistant was executed twice, concurrently, against the same
+# pending.json and metadata.json.
+ROLE = os.environ.get("VOICEBM_ROLE", "analyzer").strip().lower()
+if ROLE not in ("analyzer", "publisher"):
+    print(f"Unknown VOICEBM_ROLE={ROLE!r} — falling back to 'analyzer'")
+    ROLE = "analyzer"
+
+OWNS_ANALYSIS  = ROLE == "analyzer"   # embeds audio, answers analyze_request
+OWNS_COMMANDS  = ROLE == "analyzer"   # enrollment / thresholds / gallery
+OWNS_DISCOVERY = ROLE == "analyzer"   # pending + emote entity discovery
+OWNS_SWITCHES  = ROLE == "publisher"  # ID Injection / Transcript Preferred
+
+TRANSCRIPT_PREFERRED_TOPIC = "voicebm/transcript_preferred"
+
+# Merged into every discovery payload this role publishes: availability (so its
+# entities go Unavailable when the service stops, rather than showing the last
+# retained value forever) plus has_entity_name (so Home Assistant namespaces the
+# entity under its device).
+AVAILABILITY = discovery_defaults(ROLE)
+
+# ── worker pool ─────────────────────────────────────────────────────────────
+# paho delivers every message on its single network thread. Anything slow that
+# runs there stalls the whole client, so on_message hands work to this pool and
+# returns immediately.
+#
+# Concurrency is deliberately small: the sherpa extractor is serialized by its
+# own lock inside voicebm_models, so extra threads buy overlap between I/O and
+# inference, not parallel inference. Two is enough to let the biopsy and the
+# full-utterance request for one turn proceed without queueing behind each other.
+WORKERS = int(os.environ.get("VOICEBM_WORKERS", "2"))
+_pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="vb-worker")
+
+# Serializes the read-modify-write sequences on pending.json / metadata.json /
+# thresholds.json. Those were previously safe only because everything ran on one
+# thread; with a pool they need an explicit lock.
+_state_lock = threading.RLock()
+
+
+def submit(fn, client, userdata, msg, serialize=False):
+    """Run a handler on the pool, logging anything it raises.
+
+    serialize=True takes _state_lock for the whole handler — correct for the
+    short read-modify-write command handlers. Analysis does NOT serialize:
+    holding the lock across a full embed would put commands right back behind
+    inference, which is the stall this pool exists to remove. Analysis takes the
+    lock only where it actually mutates shared state.
+
+    A bare Future swallows exceptions until someone calls .result(), and nobody
+    does — so the wrapper logs them itself.
+    """
+    def run():
+        try:
+            if serialize:
+                with _state_lock:
+                    fn(client, userdata, msg)
+            else:
+                fn(client, userdata, msg)
+        except Exception as e:
+            import traceback
+            print(f"[worker] {getattr(msg, 'topic', '?')} failed: {e}")
+            traceback.print_exc()
+
+    try:
+        _pool.submit(run)
+    except RuntimeError:
+        run()  # pool is shutting down — finish this one inline
 
 def get_current_lead_trim_ms():
     """Live CURRENT lead trim (ms) — reads voicebm.current_lead_trim_ms from
@@ -41,7 +131,7 @@ def get_current_lead_trim_ms():
     (Replaces voicebm_config.get_active_lead_trim_ms, which read the legacy
     misnamed key — the trim governs the CURRENT pipeline, never the biopsy.)"""
     try:
-        with open("/home/user/voicebm/config.json") as _f:
+        with open(CONFIG_FILE) as _f:
             return int(json.load(_f).get("voicebm", {}).get("current_lead_trim_ms", 0))
     except Exception:
         return 0
@@ -63,9 +153,10 @@ PORT = mqtt_config['port']
 USER = mqtt_config['user']
 PASS = mqtt_config['password']
 
-# UPDATED PATH FOR WRAPPER SCRIPT (under /home/user/voicebm/bin/)
-SHERPA_SCRIPT = "/home/user/voicebm/bin/embed_stt.sh"
-SHERPA_MODEL = "/home/user/sherpa_models/nemo_en_titanet_small.onnx"
+# Embedding is in-process now (see voicebm_models). The old embed_stt.sh /
+# sherpa_embed.py subprocess pair is retained in the tree only as a standalone
+# CLI for debugging a single WAV — nothing in the service path shells out.
+# The model itself is selected by config.json -> models.speaker_model.
 
 # ACTIVE pipeline lead-trim (ms). 0 = OFF. Strips wake-word chime from the
 # front of the audio BEFORE embedding so the chime never contaminates a match
@@ -79,8 +170,8 @@ CURRENT_LEAD_TRIM_MS = get_current_lead_trim_ms()
 # enrolled_at). Slider-controlled, stored in thresholds.json as GALLERY_MAX.
 # 0 or missing = unlimited (no pruning).
 DEFAULT_GALLERY_MAX = 0
-ENROLL_DIR = "/home/user/voicebm/enroll"
-THRESHOLD_FILE = "/home/user/voicebm/out/thresholds.json"
+ENROLL_DIR = str(BASE_DIR / "enroll")
+THRESHOLD_FILE = str(BASE_DIR / "out" / "thresholds.json")
 
 # THRESHOLD SPLIT:
 # - This script uses MATCH_T_ACTIVE (slider-controlled, default 0.50)
@@ -91,7 +182,7 @@ REQUEST_TOPIC = "voicebm/stt/analyze_request"
 RESPONSE_TOPIC = "voicebm/stt/analyze_response"
 
 # Pending enrollment configuration
-PENDING_DIR = Path("/home/user/voicebm/pending_active")
+PENDING_DIR = BASE_DIR / "pending_active"
 PENDING_RECORDINGS = PENDING_DIR / "recordings"
 PENDING_EMBEDDINGS = PENDING_DIR / "embeddings"
 PENDING_JSON = PENDING_DIR / "pending.json"
@@ -106,7 +197,7 @@ PENDING_CLEAR_TOPIC = "voicebm/pending_active/clear"
 INJECT_STATE_TOPIC = "voicebm/inject_identity"
 
 # Dashboard state files (for Flask/OpenWebUI multi-platform sync)
-META_DIR = Path("/home/user/voicebm/meta")
+META_DIR = BASE_DIR / "meta"
 SETTINGS_FILE = META_DIR / "settings.json"
 ACTIVE_STATE_FILE = META_DIR / "active_state.json"
 
@@ -295,9 +386,19 @@ def cleanup_expired_pending():
 
 
 def add_to_pending_buffer(audio_path, embedding, request_id):
-    """Add unidentified voice to pending enrollment buffer."""
+    """Add unidentified voice to pending enrollment buffer.
+
+    Called from a worker thread, so the whole read-modify-write of pending.json
+    is held under _state_lock — otherwise two overlapping utterances can both
+    read the same buffer and the second write silently drops the first entry.
+    """
+    with _state_lock:
+        return _add_to_pending_buffer_locked(audio_path, embedding, request_id)
+
+
+def _add_to_pending_buffer_locked(audio_path, embedding, request_id):
     buffer = cleanup_expired_pending()
-    
+
     pending_id = f"active_{int(time.time() * 1000)}"
     
     try:
@@ -423,25 +524,55 @@ def load_gallery():
             vectors = []
             for emb_file in embeddings_dir.glob("*.txt"):
                 try:
-                    v = np.loadtxt(emb_file)
-                    if v is not None and len(v) > 0:
-                        vectors.append(v)
+                    v = np.loadtxt(emb_file).astype(np.float32).ravel()
+                    if v.size == 0:
+                        continue
+                    # L2-normalize EVERY sample before it joins the centroid.
+                    # Averaging raw embeddings lets long/loud samples dominate
+                    # by magnitude alone — the centroid drifts toward whichever
+                    # recordings happened to be loudest rather than sitting at
+                    # the middle of the speaker's direction in embedding space.
+                    n = float(np.linalg.norm(v))
+                    if n == 0.0 or not np.isfinite(n):
+                        continue
+                    vectors.append(v / n)
                 except Exception as e:
                     print(f"  Failed to load {emb_file.name}: {e}")
-            
+
             if vectors:
                 people[(person_id, display_name)] = vectors
-    
+
     except Exception as e:
         print(f"Error loading gallery: {e}")
         return {}
-    
+
     cents = {}
     for (sid, name), vecs in people.items():
-        cents[(sid, name)] = np.mean(vecs, axis=0)
-    
+        c = np.mean(vecs, axis=0)
+        n = float(np.linalg.norm(c))
+        # Re-normalize the mean of unit vectors — it is not itself unit length.
+        # With the centroid on the unit sphere, cosine against a normalized
+        # probe reduces to a plain dot product.
+        if n > 0 and np.isfinite(n):
+            cents[(sid, name)] = (c / n).astype(np.float32)
+
     print(f"Loaded {len(cents)} enrolled speakers")
-    return cents
+    return build_gallery_index(cents)
+
+
+def build_gallery_index(centroids):
+    """Pack the centroid dict into a matrix for single-matmul matching.
+
+    Returns the same mapping the rest of the code expects, with the stacked
+    matrix and key order cached on it. Scoring every enrolled speaker becomes
+    one BLAS call instead of a Python loop recomputing norms per person.
+    """
+    index = dict(centroids)
+    keys = list(centroids.keys())
+    if keys:
+        index["_keys"] = keys
+        index["_matrix"] = np.stack([centroids[k] for k in keys]).astype(np.float32)
+    return index
 
 
 def make_lead_trimmed_wav(wav_path, trim_ms):
@@ -550,45 +681,36 @@ def enforce_gallery_cap(person_dir, metadata):
     return metadata
 
 
-def create_embedding(wav_path):
-    """Create embedding using Sherpa-ONNX via bash wrapper.
+def create_embedding(wav_path, trim_lead_ms=0):
+    """Embed a WAV with the resident Sherpa-ONNX extractor.
 
-    PURE EMBEDDING — no audio surgery in here. Trimming is the CURRENT
-    pipeline's concern and happens at the call site. The biopsy is embedded
-    exactly as the handler delivered it (its lead was already handled by
-    handler.py); the full utterance arrives here already trimmed.
+    This used to shell out to embed_stt.sh -> sherpa_embed.py, paying Python
+    startup and a full ONNX session build (~1s) for ~10ms of inference, twice
+    per utterance. The model is now loaded once at first call and stays
+    resident; this function is pure inference.
+
+    trim_lead_ms strips the wake-word chime off the front in memory. The old
+    code wrote a trimmed temp WAV first and then embedded that file — same
+    result, two fewer filesystem round-trips, and nothing to clean up.
+    Returns an L2-normalized vector, or None.
     """
     try:
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            embedding_path = tmp.name
-        
-        result = subprocess.run(
-            [SHERPA_SCRIPT, wav_path, embedding_path],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        
-        if result.returncode != 0:
-            print(f"Sherpa embedding failed: {result.stderr}")
-            # embed_stt.sh routes the worker's stderr to stdout (2>&1) —
-            # the actual python error lives HERE, not in stderr.
-            if result.stdout:
-                print(f"  [worker output] {result.stdout}")
-            return None
-        
-        embedding = np.loadtxt(embedding_path)
-        os.unlink(embedding_path)
-        
-        return embedding
-        
+        return voicebm_models.embed_wav(wav_path, trim_lead_ms=trim_lead_ms)
+    except voicebm_models.ModelUnavailable as e:
+        print(f"Embedding unavailable: {e}")
+        return None
     except Exception as e:
         print(f"Embedding creation failed: {e}")
         return None
 
 
 def cosine_similarity(a, b):
-    """Calculate cosine similarity."""
+    """Cosine similarity between two vectors.
+
+    Kept general (it renormalizes) because callers outside the matching path
+    still pass raw vectors. The hot path in identify_speaker does not use this —
+    it works on pre-normalized vectors where cosine is just a dot product.
+    """
     norm_a = np.linalg.norm(a)
     norm_b = np.linalg.norm(b)
     if norm_a == 0 or norm_b == 0:
@@ -729,26 +851,43 @@ def verify_person_threshold(speaker_id, confidence, global_threshold):
 
 
 def identify_speaker(embedding, gallery, threshold):
-    """Identify speaker by comparing embedding against gallery."""
+    """Identify a speaker by scoring the probe against every enrolled centroid.
+
+    Both sides are unit-normalized (embeddings by voicebm_models.embed_*,
+    centroids by load_gallery), so the whole gallery scores in one matmul.
+    """
     if embedding is None or not gallery:
         return None, None, 0.0
-    
-    best_sid = None
-    best_name = None
-    best_sim = -1.0
-    
-    all_matches = []
-    
-    for (person_id, display_name), centroid in gallery.items():
-        sim = cosine_similarity(embedding, centroid)
-        all_matches.append((person_id, display_name, sim))
-        if sim > best_sim:
-            best_sim = sim
-            best_sid = person_id
-            best_name = display_name
-    
-    all_matches.sort(key=lambda x: x[2], reverse=True)
-    
+
+    keys = gallery.get("_keys")
+    matrix = gallery.get("_matrix")
+    if not keys or matrix is None:
+        return None, None, 0.0
+
+    probe = np.asarray(embedding, dtype=np.float32).ravel()
+    n = float(np.linalg.norm(probe))
+    if n == 0.0 or not np.isfinite(n):
+        return None, None, 0.0
+    if abs(n - 1.0) > 1e-3:
+        probe = probe / n  # defensive: a caller handed us a raw vector
+
+    if matrix.shape[1] != probe.shape[0]:
+        print(f"  [gallery] dimension mismatch: gallery={matrix.shape[1]} "
+              f"probe={probe.shape[0]} — the speaker model changed since "
+              f"enrollment. Re-enroll, or point models.speaker_model back.")
+        return None, None, 0.0
+
+    sims = matrix @ probe
+    best_idx = int(np.argmax(sims))
+    best_sim = float(sims[best_idx])
+    best_sid, best_name = keys[best_idx]
+
+    all_matches = sorted(
+        ((keys[i][0], keys[i][1], float(sims[i])) for i in range(len(keys))),
+        key=lambda x: x[2],
+        reverse=True,
+    )
+
     print("  Match candidates:")
     for pid, pname, sim in all_matches[:5]:
         marker = "[BEST]" if pid == best_sid else "      "
@@ -761,6 +900,200 @@ def identify_speaker(embedding, gallery, threshold):
     else:
         print(f"  No match (best={best_sim:.4f} < threshold={threshold})")
         return None, None, best_sim
+
+
+# person_id -> unix ts of the last utterance we attributed to them.
+# In memory only: after a restart everyone reads as returning, which is the
+# harmless direction to be wrong in — one extra greeting, never a missed one.
+_last_seen = {}
+_last_seen_lock = threading.Lock()
+
+
+def publish_speaker_session(client, speaker_id, display_name, confidence):
+    """Publish whether this speaker is RETURNING after a period of silence.
+
+    Home Assistant gets one sensor carrying the name, how long they were away,
+    and a should_greet flag. VoiceBM decides who and when; HA decides what to
+    say. Keeping the greeting text out of here means it can be reworded, made
+    time-of-day aware, or switched off without touching this service.
+
+    should_greet is deliberately conservative — see greet_min_confidence in
+    voicebm_config. Silence is a much cheaper mistake than the wrong name.
+    """
+    if not speaker_id:
+        return
+
+    cfg = get_greet_config()
+    now = time.time()
+
+    with _last_seen_lock:
+        previous = _last_seen.get(speaker_id)
+        _last_seen[speaker_id] = now
+
+    away = None if previous is None else (now - previous)
+    first_ever = previous is None
+    long_enough = first_ever or away >= cfg["after_seconds"]
+    confident = confidence >= cfg["min_confidence"]
+    should_greet = bool(long_enough and confident)
+
+    payload = {
+        "person_id": speaker_id,
+        "display_name": display_name or speaker_id,
+        "confidence": round(float(confidence), 4),
+        "should_greet": should_greet,
+        "seconds_away": None if away is None else int(away),
+        "first_seen_this_session": first_ever,
+        "greet_after_seconds": int(cfg["after_seconds"]),
+        "ts_iso": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+    }
+    client.publish("voicebm/speaker_session", json.dumps(payload), qos=1, retain=True)
+
+    if should_greet:
+        away_txt = "first time since restart" if first_ever else f"away {int(away / 60)}m"
+        print(f"  [session] {display_name} returning ({away_txt}, "
+              f"conf={confidence:.3f}) — should_greet=true")
+    elif long_enough and not confident:
+        print(f"  [session] {display_name} returning but conf={confidence:.3f} < "
+              f"{cfg['min_confidence']} — not greeting (wrong name is worse "
+              f"than no name)")
+
+
+def match_margin(embedding, gallery):
+    """(best, runner_up) similarity for a probe against the gallery.
+
+    Auto-enrollment needs to know not just how good the winner is, but how much
+    better it is than everyone else. A sample that scores 0.82 against you and
+    0.79 against your wife is a coin flip dressed up as a confident match —
+    folding it into either gallery is how two people slowly merge into one.
+
+    runner_up is -1.0 when only one person is enrolled, which makes the margin
+    trivially large. That is correct: with nobody to confuse them with, there is
+    no cross-enrollment risk. The confidence floor is what guards that case.
+    """
+    keys = gallery.get("_keys")
+    matrix = gallery.get("_matrix")
+    if not keys or matrix is None:
+        return -1.0, -1.0
+
+    probe = np.asarray(embedding, dtype=np.float32).ravel()
+    n = float(np.linalg.norm(probe))
+    if n == 0.0 or not np.isfinite(n) or matrix.shape[1] != probe.shape[0]:
+        return -1.0, -1.0
+    if abs(n - 1.0) > 1e-3:
+        probe = probe / n
+
+    sims = np.sort(matrix @ probe)[::-1]
+    return float(sims[0]), (float(sims[1]) if sims.size > 1 else -1.0)
+
+
+def wav_duration_seconds(path):
+    try:
+        import wave as _wave
+        with _wave.open(str(path), "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return 0.0
+
+
+def maybe_auto_enroll(client, userdata, speaker_id, display_name, confidence,
+                      embedding, audio_path, request_id):
+    """Fold a high-confidence sample straight into an existing person's gallery.
+
+    Returns True if the sample was enrolled (and therefore should NOT also go
+    into the pending buffer — it has already been consumed).
+
+    Every guard must pass. See voicebm_config.get_auto_enroll_config for why
+    each one is here; the short version is that this loop feeds its own input,
+    so a bad sample makes the next bad sample more likely.
+    """
+    cfg = get_auto_enroll_config()
+    if cfg["threshold"] <= 0:
+        return False                      # feature off
+    if not speaker_id:
+        return False                      # only ever strengthens a KNOWN person
+    if is_speaker_blocked(speaker_id):
+        print(f"  [auto-enroll] {speaker_id} is blocklisted — not enrolling")
+        return False
+    if confidence < cfg["threshold"]:
+        return False
+
+    duration = wav_duration_seconds(audio_path)
+    if duration < cfg["min_seconds"]:
+        print(f"  [auto-enroll] clip too short ({duration:.1f}s < "
+              f"{cfg['min_seconds']}s) — not enrolling")
+        return False
+
+    best, runner_up = match_margin(embedding, userdata.get("gallery", {}))
+    margin = best - runner_up
+    if runner_up > 0 and margin < cfg["margin"]:
+        print(f"  [auto-enroll] ambiguous: best={best:.4f} runner_up={runner_up:.4f} "
+              f"margin={margin:.4f} < {cfg['margin']} — not enrolling")
+        return False
+
+    person_dir = Path(ENROLL_DIR) / speaker_id
+    metadata_file = person_dir / "metadata.json"
+    if not metadata_file.exists():
+        print(f"  [auto-enroll] {speaker_id} has no metadata.json — not enrolling")
+        return False
+
+    try:
+        with _state_lock:
+            embeddings_dir = person_dir / "embeddings"
+            recordings_dir = person_dir / "recordings"
+            embeddings_dir.mkdir(parents=True, exist_ok=True)
+            recordings_dir.mkdir(parents=True, exist_ok=True)
+
+            with open(metadata_file, "r") as f:
+                metadata = json.load(f)
+
+            event_id = f"auto_{int(time.time() * 1000)}"
+            emb_dst = embeddings_dir / f"{event_id}.txt"
+            rec_dst = recordings_dir / f"{event_id}.wav"
+
+            np.savetxt(emb_dst, embedding)
+            shutil.copy2(audio_path, rec_dst)
+
+            now = datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+            metadata.setdefault("samples", []).append({
+                "event_id": event_id,
+                "embedding": f"embeddings/{event_id}.txt",
+                "recording": f"recordings/{event_id}.wav",
+                "enrolled_at": now,
+                "source": "auto_enroll",
+                "confidence": round(float(confidence), 4),
+                "margin": round(float(margin), 4) if runner_up > 0 else None,
+                "request_id": request_id,
+            })
+            metadata["last_updated"] = now
+            metadata["total_samples"] = len(metadata["samples"])
+
+            # Roll off the oldest so the gallery tracks how someone sounds NOW,
+            # and so any sample that slipped through the guards is transient.
+            metadata = enforce_gallery_cap(person_dir, metadata)
+
+            with open(metadata_file, "w") as f:
+                json.dump(metadata, f, indent=2)
+
+            userdata["gallery"] = load_gallery()
+
+        print(f"  [auto-enroll] +1 sample for {display_name} ({speaker_id}) "
+              f"conf={confidence:.4f} margin={margin:.4f} "
+              f"total={metadata['total_samples']}")
+
+        client.publish("voicebm/auto_enroll/last", json.dumps({
+            "person_id": speaker_id,
+            "display_name": display_name,
+            "confidence": round(float(confidence), 4),
+            "margin": round(float(margin), 4) if runner_up > 0 else None,
+            "duration_s": round(duration, 2),
+            "total_samples": metadata["total_samples"],
+            "ts_iso": now,
+        }), qos=1, retain=True)
+        return True
+
+    except Exception as e:
+        print(f"  [auto-enroll] failed for {speaker_id}: {e}")
+        return False
 
 
 def publish_discovery(client):
@@ -784,6 +1117,7 @@ def publish_discovery(client):
         "json_attributes_topic": PENDING_TOPIC,
         "icon": "mdi:account-question",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -800,6 +1134,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/pending_active/audio_url",
         "icon": "mdi:volume-high",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -816,6 +1151,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/pending_active/current_id",
         "icon": "mdi:identifier",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -833,6 +1169,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/pending_active/person_name",
         "icon": "mdi:account-edit",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -853,6 +1190,7 @@ def publish_discovery(client):
         "payload_press": "PRESS",
         "icon": "mdi:account-plus",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -870,6 +1208,7 @@ def publish_discovery(client):
         "payload_press": "PRESS",
         "icon": "mdi:account-remove",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -887,6 +1226,7 @@ def publish_discovery(client):
         "payload_press": "PRESS",
         "icon": "mdi:play-circle",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -904,6 +1244,7 @@ def publish_discovery(client):
         "payload_press": "PRESS",
         "icon": "mdi:delete-sweep",
         "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -923,6 +1264,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/active_speaker",
         "icon": "mdi:account-voice",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_speaker/config",
@@ -950,6 +1292,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/active_speaker_id",
         "icon": "mdi:identifier",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_speaker_id/config",
@@ -966,6 +1309,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/current_speaker_id",
         "icon": "mdi:identifier",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_current_speaker_id/config",
@@ -984,6 +1328,7 @@ def publish_discovery(client):
         "unit_of_measurement": "%",
         "icon": "mdi:percent",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_confidence/config",
@@ -1000,6 +1345,7 @@ def publish_discovery(client):
         "value_template": "{{ value_json.decision }}",
         "icon": "mdi:check-decagram",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_decision/config",
@@ -1017,6 +1363,7 @@ def publish_discovery(client):
         "unit_of_measurement": "score",
         "icon": "mdi:chart-line",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_score/config",
@@ -1033,6 +1380,7 @@ def publish_discovery(client):
         "value_template": "{{ 'Detected' if value_json.decision == 'accepted' else 'Unknown' }}",
         "icon": "mdi:check-circle",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_accepted/config",
@@ -1048,6 +1396,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/active/unprocessed_samples",
         "icon": "mdi:file-question",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_unprocessed/config",
@@ -1065,6 +1414,7 @@ def publish_discovery(client):
         "state_topic": "voicebm/active/current_event_id",
         "icon": "mdi:file-document",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_active_event_id/config",
@@ -1085,6 +1435,7 @@ def publish_discovery(client):
         "mode": "slider",
         "icon": "mdi:tune-vertical",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/number/voicebm_active_threshold/config",
@@ -1121,6 +1472,7 @@ def publish_discovery(client):
         "unit_of_measurement": "ms",
         "icon": "mdi:content-cut",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/number/voicebm_active_lead_trim/config",
@@ -1144,6 +1496,7 @@ def publish_discovery(client):
         "unit_of_measurement": "samples",
         "icon": "mdi:image-multiple",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/number/voicebm_gallery_max/config",
@@ -1164,6 +1517,7 @@ def publish_discovery(client):
         "unit_of_measurement": "blocked",
         "icon": "mdi:account-cancel",
         "device": device,
+        **AVAILABILITY,
     }
     client.publish(
         f"{discovery_prefix}/sensor/voicebm_blocklist_state/config",
@@ -1173,6 +1527,95 @@ def publish_discovery(client):
     )
 
     
+    # ── adaptive enrollment ─────────────────────────────────────────────────
+    # 0 = OFF. The slider starts at 0.60 rather than the matching threshold so
+    # nudging it off zero cannot accidentally land somewhere permissive.
+    auto_cfg = get_auto_enroll_config()
+    auto_threshold_config = {
+        "name": "Auto Enroll Threshold",
+        "unique_id": "voicebm_auto_enroll_threshold",
+        "command_topic": "voicebm/auto_enroll/threshold/set",
+        "state_topic": "voicebm/auto_enroll/threshold",
+        "min": 0.0, "max": 0.95, "step": 0.01,
+        "mode": "slider",
+        "icon": "mdi:account-plus-outline",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/number/voicebm_auto_enroll_threshold/config",
+        json.dumps(auto_threshold_config), qos=1, retain=True,
+    )
+    client.publish("voicebm/auto_enroll/threshold",
+                   str(auto_cfg["threshold"]), qos=1, retain=True)
+    print(f"  Initialized auto-enroll threshold: {auto_cfg['threshold']} "
+          f"({'OFF' if auto_cfg['threshold'] <= 0 else 'ON'})")
+
+    declined_config = {
+        "name": "Unknown Speaker Declined",
+        "unique_id": "voicebm_unknown_declined",
+        "state_topic": "voicebm/unknown_declined",
+        "device_class": "problem",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:account-cancel-outline",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/binary_sensor/voicebm_unknown_declined/config",
+        json.dumps(declined_config), qos=1, retain=True,
+    )
+
+    session_config = {
+        "name": "Speaker Session",
+        "unique_id": "voicebm_speaker_session",
+        "state_topic": "voicebm/speaker_session",
+        "value_template": "{{ value_json.display_name }}",
+        "json_attributes_topic": "voicebm/speaker_session",
+        "icon": "mdi:account-clock",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/sensor/voicebm_speaker_session/config",
+        json.dumps(session_config), qos=1, retain=True,
+    )
+
+    training_config = {
+        "name": "Training Mode",
+        "unique_id": "voicebm_training_mode",
+        "command_topic": "voicebm/training_mode/set",
+        "state_topic": "voicebm/training_mode",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:school-outline",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/switch/voicebm_training_mode/config",
+        json.dumps(training_config), qos=1, retain=True,
+    )
+    client.publish("voicebm/training_mode",
+                   "ON" if get_training_mode() else "OFF", qos=1, retain=True)
+    print(f"  Initialized training mode: {'ON' if get_training_mode() else 'OFF'}")
+
+    auto_last_config = {
+        "name": "Last Auto Enrollment",
+        "unique_id": "voicebm_auto_enroll_last",
+        "state_topic": "voicebm/auto_enroll/last",
+        "value_template": "{{ value_json.display_name }}",
+        "json_attributes_topic": "voicebm/auto_enroll/last",
+        "icon": "mdi:account-plus",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/sensor/voicebm_auto_enroll_last/config",
+        json.dumps(auto_last_config), qos=1, retain=True,
+    )
+
     print("Published MQTT Discovery for pending enrollment controls + Active Identity entities + Active Threshold")
 
 
@@ -1616,12 +2059,33 @@ def handle_analysis_request(client, userdata, msg):
         entry = None
         pending_wav_for_emote = None
         if is_full_audio and not too_short:
-            print(f"  Adding to pending buffer: {display_name or 'user'} (available for enrollment/training)")
-            entry = add_to_pending_buffer(embed_source, embedding, request_id)
-            if entry:
-                publish_pending_status(client)
-                # Emote (full utterance, post-trim) — carried for after identity work
-                pending_wav_for_emote = str(PENDING_RECORDINGS / f"{entry['id']}.wav")
+            # Adaptive enrollment first. A sample confidently belonging to an
+            # already-known person is worth more in their gallery than sitting
+            # in a review queue, and consuming it here keeps the pending buffer
+            # for what it is actually for: voices we could NOT place.
+            auto_enrolled = maybe_auto_enroll(
+                client, userdata, speaker_id, display_name, confidence,
+                embedding, embed_source, request_id,
+            )
+            if auto_enrolled:
+                pending_wav_for_emote = embed_source
+            elif speaker_id and not get_training_mode():
+                # Recognised, just not confidently enough to enrol unsupervised.
+                # With training mode off the pending buffer is reserved for
+                # voices we could NOT place — otherwise a talkative enrolled
+                # person evicts a guest's only clip from the five slots before
+                # anyone names them.
+                print(f"  Recognised {display_name} ({confidence:.3f}) below the "
+                      f"auto-enroll bar — not queuing (training mode off)")
+                pending_wav_for_emote = embed_source
+            else:
+                reason = "unknown voice" if not speaker_id else "training mode"
+                print(f"  Adding to pending buffer: {display_name or 'user'} ({reason})")
+                entry = add_to_pending_buffer(embed_source, embedding, request_id)
+                if entry:
+                    publish_pending_status(client)
+                    # Emote (full utterance, post-trim) — carried for after identity work
+                    pending_wav_for_emote = str(PENDING_RECORDINGS / f"{entry['id']}.wav")
 
         # =================================================================
         # CRITICAL FIX: Map unknowns to virtual "user" identity for blocklist check
@@ -1670,6 +2134,11 @@ def handle_analysis_request(client, userdata, msg):
                 client.publish(f"{speaker_id}/voice", "ON", qos=1, retain=True)
                 last_published_person = speaker_id  # Store for next clearing cycle
                 print(f"  Published binary sensor: {speaker_id}/voice = ON")
+
+            # Returning-speaker signal. Sits here, inside should_publish_active,
+            # so it fires exactly once per utterance — the biopsy and the
+            # full-audio pass must not both reset the timer.
+            publish_speaker_session(client, speaker_id, display_name, confidence)
             
             # Write active state to filesystem for dashboard (Flask/OpenWebUI multi-platform sync)
             write_active_state_file(speaker_id, display_name, confidence, decision)
@@ -1679,7 +2148,7 @@ def handle_analysis_request(client, userdata, msg):
             if speaker_id:  # Only for identified users, not unknowns
                 # Count embeddings in enrollment gallery
                 from pathlib import Path
-                enroll_dir = Path("/home/user/voicebm/enroll") / speaker_id / "embeddings"
+                enroll_dir = Path(ENROLL_DIR) / speaker_id / "embeddings"
                 gallery_size = len(list(enroll_dir.glob('*.txt'))) if enroll_dir.exists() else 0
                 
                 # Merge all attributes together
@@ -1864,68 +2333,333 @@ def handle_gallery_max_set(client, userdata, msg):
 
 def on_connect(client, userdata, flags, reason_code, properties):
     global inject_identity_enabled
-    
+
     if reason_code == 0:
-        print(f"Connected to MQTT broker at 127.0.0.1:1883")
-        
-        client.subscribe(REQUEST_TOPIC, qos=1)
-        print(f"Subscribed to voicebm/stt/analyze_request")
-        
-        client.subscribe(INJECT_STATE_TOPIC, qos=1)
-        print(f"Subscribed to voicebm/inject_identity")
-        
+        print(f"Connected to MQTT broker at {BROKER}:{PORT} as role={ROLE}")
+
+        publish_online(client, ROLE)
+
+        # Home Assistant's birth message. HA re-announces itself here after a
+        # restart; discovery configs are retained so they survive on their own,
+        # but non-retained state does not — this is the cue to republish
+        # everything so entities repopulate instead of sitting Unknown.
+        client.subscribe("homeassistant/status", qos=1)
+
         client.subscribe("voicebm/blocklist/+", qos=1)
         print("Subscribed to voicebm/blocklist/+ (blocklist states)")
-        
-        client.subscribe(PENDING_ENROLL_TOPIC, qos=1)
-        client.subscribe(PENDING_REJECT_TOPIC, qos=1)
-        client.subscribe(PENDING_CLEAR_TOPIC, qos=1)
-        print("Subscribed to pending command topics")
-        
-        client.subscribe("voicebm/pending_active/person_name/set", qos=1)
-        client.subscribe("voicebm/pending_active/enroll_btn", qos=1)
-        client.subscribe("voicebm/pending_active/reject_btn", qos=1)
-        client.subscribe("voicebm/pending_active/play_btn", qos=1)
-        print("Subscribed to pending UI control topics")
-        
-        client.subscribe("voicebm/active/threshold/set", qos=1)
-        client.subscribe("voicebm/active/lead_trim/set", qos=1)
-        client.subscribe("voicebm/gallery_max/set", qos=1)
-        print("Subscribed to active threshold control")
-        
-        # Subscribe to per-person threshold overrides
-        client.subscribe("+/threshold_override/set", qos=1)
-        print("Subscribed to per-person threshold overrides (+/threshold_override/set)")
-        
-        publish_discovery(client)
-        publish_pending_status(client)
-        publish_emote_discovery(client)
-        
+
+        if OWNS_ANALYSIS:
+            client.subscribe(REQUEST_TOPIC, qos=1)
+            print("Subscribed to voicebm/stt/analyze_request")
+
+        client.subscribe(INJECT_STATE_TOPIC, qos=1)
+        print("Subscribed to voicebm/inject_identity")
+
+        # Command topics are handled by exactly ONE role. Both services used to
+        # subscribe to all of these and both used to act on them, so a single
+        # HA button press ran enrollment twice against the same JSON files —
+        # a lost-update race with no locking anywhere near it.
+        if OWNS_COMMANDS:
+            client.subscribe(PENDING_ENROLL_TOPIC, qos=1)
+            client.subscribe(PENDING_REJECT_TOPIC, qos=1)
+            client.subscribe(PENDING_CLEAR_TOPIC, qos=1)
+            print("Subscribed to pending command topics")
+
+            client.subscribe("voicebm/pending_active/person_name/set", qos=1)
+            client.subscribe("voicebm/pending_active/enroll_btn", qos=1)
+            client.subscribe("voicebm/pending_active/reject_btn", qos=1)
+            client.subscribe("voicebm/pending_active/play_btn", qos=1)
+            print("Subscribed to pending UI control topics")
+
+            client.subscribe("voicebm/active/threshold/set", qos=1)
+            client.subscribe("voicebm/active/lead_trim/set", qos=1)
+            client.subscribe("voicebm/gallery_max/set", qos=1)
+            client.subscribe("voicebm/auto_enroll/threshold/set", qos=1)
+            client.subscribe("voicebm/training_mode/set", qos=1)
+            print("Subscribed to active threshold control")
+
+            client.subscribe("+/threshold_override/set", qos=1)
+            print("Subscribed to per-person threshold overrides")
+
+        if OWNS_SWITCHES:
+            client.subscribe(f"{INJECT_STATE_TOPIC}/set", qos=1)
+            client.subscribe(f"{TRANSCRIPT_PREFERRED_TOPIC}/set", qos=1)
+            print("Subscribed to switch command topics")
+
+        republish_all(client)
+
     else:
         print(f"Failed to connect, reason code: {reason_code}")
 
 
+def mic_ingest_loop(client, userdata, host, port):
+    """Accept raw PCM pushed from a microphone and route it into the SAME
+    pending/auto-enroll flow the voice satellites use.
+
+    This exists so a microphone on a machine that cannot reach the container's
+    audio devices — a Windows desktop, where Docker Desktop gives containers no
+    WASAPI or ALSA passthrough — can still feed VoiceBM. ffmpeg runs over there
+    and pushes here.
+
+    Deliberately NOT a separate service: everything downstream (VAD, embedding,
+    the gallery, the pending buffer, auto-enrollment, the Home Assistant
+    entities) already lives in this process. Running it here means a discovered
+    voice shows up under the same "Pending Active Voices" controls as one that
+    came in through a satellite, with no second pipeline to keep in step.
+
+    Expects 16 kHz mono s16le. It is a raw stream with no header, so a format
+    mismatch cannot be detected — it would simply embed noise.
+    """
+    import socket
+
+    SR = 16000
+    MIN_SEG = float(os.environ.get("VOICEBM_MIC_MIN_SEGMENT", "1.0"))
+
+    try:
+        vad = voicebm_models.new_vad(SR, 20.0)
+    except Exception as e:
+        print(f"[mic] cannot start — VAD unavailable: {e}")
+        return
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind((host, port))
+    except OSError as e:
+        print(f"[mic] cannot bind {host}:{port} — {e}")
+        return
+    srv.listen(1)
+    print(f"[mic] listening for PCM on tcp://{host}:{port} "
+          f"(16000Hz mono s16le) — run the sender when you want it to listen")
+
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except OSError as e:
+            print(f"[mic] accept failed: {e}")
+            time.sleep(1)
+            continue
+
+        print(f"[mic] sender connected from {addr[0]} — listening")
+        conn.settimeout(30)
+        vad.reset()
+
+        try:
+            while True:
+                raw = conn.recv(8192)
+                if not raw:
+                    break
+
+                samples = (np.frombuffer(raw, dtype=np.int16)
+                           .astype(np.float32) / 32768.0)
+                vad.accept_waveform(np.ascontiguousarray(samples))
+
+                while not vad.empty():
+                    seg = np.asarray(vad.front.samples, dtype=np.float32)
+                    vad.pop()
+                    if len(seg) / SR < MIN_SEG:
+                        continue
+                    try:
+                        handle_mic_segment(client, userdata, seg, SR)
+                    except Exception as e:
+                        print(f"[mic] segment failed: {e}")
+
+        except OSError as e:
+            print(f"[mic] connection error: {e}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            print("[mic] sender disconnected — idle")
+
+
+def handle_mic_segment(client, userdata, samples, sample_rate):
+    """One VAD-bounded utterance from the mic feed.
+
+    Same three outcomes as a satellite utterance, so the Home Assistant side
+    needs no special handling:
+      known + confident   -> folded into their gallery (adaptive enrollment)
+      known but not sure  -> ignored; not worth a review prompt
+      unknown             -> pending buffer, surfaces as a voice to name
+    """
+    embedding = voicebm_models.embed_samples(samples, sample_rate)
+    if embedding is None:
+        return
+
+    gallery = userdata.get("gallery", {})
+    threshold = DEFAULT_THRESHOLD_ACTIVE
+    try:
+        with open(THRESHOLD_FILE, "r") as f:
+            threshold = float(json.load(f).get("MATCH_T_ACTIVE",
+                                               DEFAULT_THRESHOLD_ACTIVE))
+    except Exception:
+        pass
+
+    speaker_id, display_name, confidence = identify_speaker(
+        embedding, gallery, threshold)
+    speaker_id = verify_person_threshold(speaker_id, confidence, threshold)
+    if speaker_id is None:
+        display_name = None
+
+    duration = len(samples) / float(sample_rate)
+    request_id = f"mic_{int(time.time() * 1000)}"
+
+    # The pending buffer and the gallery both want a real file on disk.
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        wav_path = tmp.name
+    try:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(wav_path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(pcm.tobytes())
+
+        if speaker_id:
+            if maybe_auto_enroll(client, userdata, speaker_id, display_name,
+                                 confidence, embedding, wav_path, request_id):
+                return
+            if not get_training_mode():
+                print(f"[mic] {display_name} ({confidence:.3f}, {duration:.1f}s) "
+                      f"— known, below auto-enroll bar, discarding "
+                      f"(turn on Training Mode to keep these)")
+                return
+            # Training mode: keep it for review so this person's gallery can
+            # learn a microphone or room it has not heard them in before.
+            entry = add_to_pending_buffer(wav_path, embedding, request_id)
+            if entry:
+                publish_pending_status(client)
+                print(f"[mic] {display_name} ({confidence:.3f}, {duration:.1f}s) "
+                      f"-> pending for review [training mode]")
+            return
+
+        # Unknown voice. This is the one worth asking about.
+        entry = add_to_pending_buffer(wav_path, embedding, request_id)
+        if entry:
+            publish_pending_status(client)
+            print(f"[mic] UNKNOWN voice ({duration:.1f}s, best={confidence:.3f}) "
+                  f"-> pending, waiting to be named in Home Assistant")
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+def publish_switch_discovery(client):
+    """Discovery for the two global switches. Publisher role only — these are
+    system-wide settings, not per-utterance analysis state."""
+    from voicebm_config import get_inject_identity, get_transcript_preferred
+
+    discovery_prefix = "homeassistant"
+    device = {
+        "identifiers": ["voicebm"],
+        "name": "Voice Biometrics",
+        "manufacturer": "David M. Dryver Sr.",
+        "model": "Home Assistant Voice Biometrics",
+        "sw_version": "2.1",
+    }
+
+    switches = (
+        ("voicebm_inject_identity", "ID Injection", INJECT_STATE_TOPIC,
+         "mdi:account-arrow-right", get_inject_identity()),
+        ("voicebm_transcript_preferred", "Transcript Preferred",
+         TRANSCRIPT_PREFERRED_TOPIC, "mdi:transcribe", get_transcript_preferred()),
+    )
+
+    for uid, name, state_topic, icon, current in switches:
+        config = {
+            "name": name,
+            "unique_id": uid,
+            "command_topic": f"{state_topic}/set",
+            "state_topic": state_topic,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": icon,
+            "device": device,
+            **AVAILABILITY,
+        }
+        client.publish(f"{discovery_prefix}/switch/{uid}/config",
+                       json.dumps(config), qos=1, retain=True)
+        # config.json is the source of truth for both — echo the stored value
+        # so HA's toggle reflects reality rather than whatever it last saw.
+        client.publish(state_topic, "ON" if current else "OFF", qos=1, retain=True)
+        print(f"  switch {name}: {'ON' if current else 'OFF'}")
+
+
+def republish_all(client):
+    """Publish discovery + current state. Runs on connect and on HA birth."""
+    if OWNS_DISCOVERY:
+        publish_discovery(client)
+        publish_emote_discovery(client)
+    if OWNS_SWITCHES:
+        publish_switch_discovery(client)
+    publish_pending_status(client)
+
+
 def on_message(client, userdata, msg):
-    global inject_identity_enabled, pending_person_name
-    
+    """MQTT dispatch. Cheap handlers run inline; anything that touches a model
+    or the filesystem is handed to the worker pool.
+
+    Everything used to run inline on the paho network thread, so a single
+    multi-second embed blocked enrollment commands, threshold changes and
+    blocklist updates for its whole duration — and serialized the biopsy
+    against the full-audio request the handler deliberately sends in parallel.
+    """
     topic = msg.topic
-    
+
+    if topic == "homeassistant/status":
+        try:
+            if msg.payload.decode("utf-8") == "online":
+                print("[HA] birth message — republishing discovery and state")
+                republish_all(client)
+        except Exception as e:
+            print(f"[HA] birth handling failed: {e}")
+        return
+
+    if topic == REQUEST_TOPIC:
+        if OWNS_ANALYSIS:
+            submit(handle_analysis_request, client, userdata, msg)
+        return
+
     if topic.startswith("voicebm/blocklist/") and not topic.endswith("/set"):
         handle_blocklist_state(client, userdata, msg)
-    elif topic == REQUEST_TOPIC:
-        handle_analysis_request(client, userdata, msg)
-    elif topic == INJECT_STATE_TOPIC:
+        return
+
+    submit(_handle_command, client, userdata, msg, serialize=True)
+
+
+def _handle_command(client, userdata, msg):
+    global inject_identity_enabled, pending_person_name
+
+    topic = msg.topic
+
+    # State echo — every role tracks this, it is not a command.
+    if topic == INJECT_STATE_TOPIC:
         try:
             state = msg.payload.decode("utf-8")
             new_enabled = state == "ON"
             if inject_identity_enabled != new_enabled:
                 inject_identity_enabled = new_enabled
                 print(f"Injection state updated: {state} (enabled={new_enabled})")
-                # Write settings to filesystem for dashboard
                 write_settings_file()
         except Exception as e:
             print(f"Failed to parse injection state: {e}")
-    elif topic == PENDING_ENROLL_TOPIC:
+        return
+
+    if OWNS_SWITCHES:
+        if topic == f"{INJECT_STATE_TOPIC}/set":
+            handle_inject_set(client, userdata, msg)
+            return
+        if topic == f"{TRANSCRIPT_PREFERRED_TOPIC}/set":
+            handle_transcript_preferred_set(client, userdata, msg)
+            return
+
+    if not OWNS_COMMANDS:
+        return
+
+    if topic == PENDING_ENROLL_TOPIC:
         handle_pending_enroll(client, userdata, msg)
     elif topic == PENDING_REJECT_TOPIC:
         handle_pending_reject(client, userdata, msg)
@@ -1945,53 +2679,174 @@ def on_message(client, userdata, msg):
         handle_lead_trim_set(client, userdata, msg)
     elif topic == "voicebm/gallery_max/set":
         handle_gallery_max_set(client, userdata, msg)
+    elif topic == "voicebm/auto_enroll/threshold/set":
+        handle_auto_enroll_threshold_set(client, userdata, msg)
+    elif topic == "voicebm/training_mode/set":
+        handle_training_mode_set(client, userdata, msg)
     elif topic.endswith("/threshold_override/set"):
         handle_person_threshold_set(client, userdata, msg)
 
 
+def handle_training_mode_set(client, userdata, msg):
+    """Toggle whether uncertain matches of KNOWN people queue for review.
+
+    Off is the right default: the pending buffer is five deep, and an enrolled
+    person who talks a lot will evict a guest's only clip before anyone names
+    them. Turn it on deliberately when broadening someone's gallery.
+    """
+    try:
+        state = msg.payload.decode("utf-8").strip().upper()
+        enabled = state == "ON"
+        update_voicebm_config_key("training_mode", enabled)
+        client.publish("voicebm/training_mode", "ON" if enabled else "OFF",
+                       qos=1, retain=True)
+        print(f"[training] mode -> {state}"
+              + (" — uncertain matches of known people will queue for review"
+                 if enabled else " — pending reserved for unknown voices"))
+    except Exception as e:
+        print(f"Failed to set training mode: {e}")
+
+
+def handle_auto_enroll_threshold_set(client, userdata, msg):
+    """Adaptive-enrollment confidence floor. 0 disables the feature.
+
+    Warns when the value is set at or below the matching threshold: at that
+    point every accepted match also auto-enrolls, including false accepts, and
+    the gallery starts drifting toward whoever the mistakes belong to.
+    """
+    try:
+        value = float(msg.payload.decode("utf-8"))
+        if not (0.0 <= value <= 0.95):
+            print(f"Invalid auto-enroll threshold: {value}")
+            return
+
+        if value > 0:
+            try:
+                with open(THRESHOLD_FILE, "r") as f:
+                    match_t = float(json.load(f).get("MATCH_T_ACTIVE",
+                                                     DEFAULT_THRESHOLD_ACTIVE))
+            except Exception:
+                match_t = DEFAULT_THRESHOLD_ACTIVE
+            if value <= match_t:
+                print(f"WARNING: auto-enroll threshold {value:.2f} is not above the "
+                      f"matching threshold {match_t:.2f} — every match will "
+                      f"auto-enroll, including false accepts. Raise it.")
+
+        update_voicebm_config_key("auto_enroll_threshold", value)
+        client.publish("voicebm/auto_enroll/threshold", str(value), qos=1, retain=True)
+        print(f"[auto-enroll] threshold -> {value} "
+              f"({'OFF' if value <= 0 else 'ON'})")
+    except ValueError:
+        print("auto-enroll threshold: non-numeric payload ignored")
+    except Exception as e:
+        print(f"Failed to set auto-enroll threshold: {e}")
+
+
+def handle_inject_set(client, userdata, msg):
+    """HA/dashboard flipped the ID Injection switch. config.json is the source
+    of truth; the retained state topic is the echo everything else reads."""
+    global inject_identity_enabled
+    try:
+        state = msg.payload.decode("utf-8").strip().upper()
+        enabled = state == "ON"
+        inject_identity_enabled = enabled
+        update_voicebm_config_key("inject_identity", enabled)
+        client.publish(INJECT_STATE_TOPIC, "ON" if enabled else "OFF", qos=1, retain=True)
+        write_settings_file()
+        print(f"[switch] inject_identity -> {state}")
+    except Exception as e:
+        print(f"Failed to set inject_identity: {e}")
+
+
+def handle_transcript_preferred_set(client, userdata, msg):
+    """HA/dashboard flipped the Transcript Preferred switch."""
+    try:
+        state = msg.payload.decode("utf-8").strip().upper()
+        enabled = state == "ON"
+        update_voicebm_config_key("transcript_preferred", enabled)
+        client.publish(TRANSCRIPT_PREFERRED_TOPIC, "ON" if enabled else "OFF",
+                       qos=1, retain=True)
+        print(f"[switch] transcript_preferred -> {state}")
+    except Exception as e:
+        print(f"Failed to set transcript_preferred: {e}")
+
+
 def main():
     global inject_identity_enabled
-    
+
     print("=" * 60)
-    print("Voice Biometrics MQTT Service (ACTIVE PIPELINE)")
+    print(f"VoiceBM MQTT Service — role={ROLE}")
     print("=" * 60)
-    print(f"MQTT Broker: 127.0.0.1:1883")
-    print(f"Request Topic: voicebm/stt/analyze_request")
-    print(f"Response Topic: voicebm/stt/analyze_response")
-    print(f"Pending Buffer Size: 5")
+    print(f"MQTT Broker: {BROKER}:{PORT}")
+    print(f"Request Topic: {REQUEST_TOPIC}")
+    print(f"Response Topic: {RESPONSE_TOPIC}")
+    print(f"Pending Buffer Size: {PENDING_BUFFER_SIZE}")
+    print(f"Workers: {WORKERS}")
     print("=" * 60)
-    
+
     setup_pending_dirs()
-    
+
     # Write initial settings for dashboard
     print("\nInitializing dashboard state files...")
     write_settings_file()
     
     print("\nLoading enrollment gallery...")
     gallery = load_gallery()
-    
+
     if not gallery:
         print("Warning: No enrolled speakers found!")
-    
+
+    if OWNS_ANALYSIS:
+        # Build the ONNX session NOW rather than on the first utterance, so
+        # startup cost lands during boot instead of showing up as a one-off
+        # multi-second delay on whoever speaks first after a restart.
+        print("\nWarming up the speaker embedding model...")
+        try:
+            voicebm_models.get_extractor()
+        except Exception as e:
+            print(f"FATAL: speaker model would not load: {e}")
+            return
+
     client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
     client.username_pw_set(USER, PASS)
-    client.user_data_set({"gallery": gallery})
+    userdata = {"gallery": gallery}
+    client.user_data_set(userdata)
     client.on_connect = on_connect
     client.on_message = on_message
-    
+    # Must precede connect() — the will rides in the CONNECT packet.
+    attach_availability(client, ROLE)
+    client.reconnect_delay_set(min_delay=1, max_delay=60)
+
     try:
         client.connect(BROKER, PORT, 60)
     except Exception as e:
         print(f"MQTT connection failed: {e}")
         return
-    
+
+    # Optional microphone ingest. Idle until something connects, so leaving it
+    # enabled costs nothing — the sender script is what decides when VoiceBM is
+    # actually listening.
+    mic_port = int(os.environ.get("VOICEBM_MIC_PORT", "0"))
+    if OWNS_ANALYSIS and mic_port > 0:
+        threading.Thread(
+            target=mic_ingest_loop,
+            args=(client, userdata,
+                  os.environ.get("VOICEBM_MIC_HOST", "0.0.0.0"), mic_port),
+            daemon=True,
+            name="mic-ingest",
+        ).start()
+
     print("\nVoice biometrics service ready")
     print("Press Ctrl+C to exit\n")
-    
+
     try:
         client.loop_forever()
     except KeyboardInterrupt:
         print("\n\nShutting down...")
+        # Say goodbye explicitly. A clean DISCONNECT suppresses the LWT, so
+        # without this the entities would stay "online" after a deliberate stop.
+        client.publish(f"voicebm/status/{ROLE}", "offline", qos=1, retain=True)
+        _pool.shutdown(wait=False, cancel_futures=True)
         client.disconnect()
         print("Service stopped")
 

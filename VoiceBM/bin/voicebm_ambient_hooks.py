@@ -54,14 +54,18 @@ import subprocess
 import numpy as np
 from pathlib import Path
 
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+
 # ── Fixed paths (canonical VoiceBM layout — overridable via config.json) ──────
 SHERPA_PYTHON = '/home/user/miniforge3/envs/vb/bin/python3'
 SHERPA_WORKER = '/home/user/.local/bin/sherpa_embed.py'
 SHERPA_MODEL  = '/home/user/sherpa_models/nemo_en_titanet_small.onnx'
-SER_SCRIPT    = '/home/user/voicebm/bin/ser_infer.sh'
-ENROLL_DIR    = '/home/user/voicebm/enroll'
-THR_FILE      = '/home/user/voicebm/out/thresholds.json'
-CONFIG_FILE   = '/home/user/voicebm/config.json'
+SER_SCRIPT    = str(BASE_DIR / "bin" / "ser_infer.sh")
+ENROLL_DIR    = str(BASE_DIR / "enroll")
+THR_FILE      = str(BASE_DIR / "out" / "thresholds.json")
+CONFIG_FILE   = str(BASE_DIR / "config.json")
 
 DISCOVERY_PREFIX = 'homeassistant'
 
@@ -196,7 +200,7 @@ def ambient_thresholds():
     Falls back to the passive MATCH_T if ambient_context is not configured.
     """
     try:
-        with open('/home/user/voicebm/config.json', 'r') as f:
+        with open(str(BASE_DIR / "config.json"), 'r') as f:
             thr = json.load(f).get('thresholds', {})
         match_t = float(thr.get('ambient_context', passive_threshold()))
         margin  = float(thr.get('ambient_margin', 0.05))

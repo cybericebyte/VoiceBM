@@ -1,0 +1,11 @@
+[Unit]
+Description=VoiceBM Recording Cleanup Timer - Run daily at 2 AM
+Requires=voicebm-cleanup.service
+
+[Timer]
+OnCalendar=daily
+OnCalendar=02:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

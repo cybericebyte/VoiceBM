@@ -1,0 +1,18 @@
+[Unit]
+Description=VoiceBM Global Publisher (ID Injection + Latest Result)
+After=network.target mosquitto.service
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+Environment=PYTHONUNBUFFERED=1
+Environment=VOICEBM_BASE=/home/user/voicebm
+Environment=VOICEBM_ROLE=publisher
+ExecStart=/home/user/miniforge3/envs/vb/bin/python3 /home/user/voicebm/bin/voicebm_global_publisher.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=voicebm.target

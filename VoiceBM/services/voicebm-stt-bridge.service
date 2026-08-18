@@ -1,0 +1,21 @@
+[Unit]
+Description=VoiceBM STT Bridge (Wyoming bridge for OpenWebUI / OpenAI-compatible STT)
+After=network.target docker.service
+Wants=docker.service
+PartOf=voicebm.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/voicebm
+ExecStart=/usr/bin/python3 /home/user/voicebm/bin/voicebm_stt_bridge.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+Environment=WYOMING_PORT=10300
+Environment=PORT=8005
+Environment=VOICEBM_BASE=/home/user/voicebm
+
+[Install]
+WantedBy=multi-user.target

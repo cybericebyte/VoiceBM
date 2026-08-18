@@ -95,13 +95,15 @@ for f in "$PKG_ROOT"/bin/*; do
   b="$(basename "$f")"
   case "$b" in
     sherpa_embed.py|ser_worker.py)          continue ;;
-    voicebm_config.py|voicebm_dashboard.py) dst="$CF_BASE/$b" ;;
+    # voicebm_models.py joins voicebm_config.py at the root: every service does
+    # sys.path.insert(VOICEBM_BASE) and imports both from there.
+    voicebm_config.py|voicebm_models.py|voicebm_dashboard.py) dst="$CF_BASE/$b" ;;
     *)                                      dst="$CF_BASE/bin/$b" ;;
   esac
   install -m 0755 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$f" "$dst"
   rewrite "$dst"
 done
-ok "engine -> $CF_BASE  (config + dashboard at root, scripts in bin/)"
+ok "engine -> $CF_BASE  (config + models + dashboard at root, scripts in bin/)"
 
 # ── 3. workers ──────────────────────────────────────────────────────────────
 head "3. Workers"
@@ -114,11 +116,58 @@ head "4. Config"
 install -m 0644 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$CONFIG" "$CF_BASE/config.json"
 ok "config.json -> $CF_BASE/config.json"
 
+# ── 4b. models ─────────────────────────────────────────────────────────────
+# The speaker embedder and the VAD are both ONNX now and both live here. The
+# VAD used to be pulled from GitHub by torch.hub at first run, inside a system
+# that advertises itself as fully offline; fetching it at deploy time instead
+# means a running VoiceBM never needs the network.
+head "4b. Models"
+MODEL_DIR="$CF_BASE/models"
+install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$MODEL_DIR"
+
+SPEAKER_MODEL="$(PYTHONNOUSERSITE=1 python3 - "$CONFIG" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+print(c.get("models", {}).get("speaker_model",
+      "wespeaker_en_voxceleb_resnet34_LM.onnx"))
+PY
+)"
+
+fetch_model() {  # fetch_model <url> <dest>
+  if [[ -s "$2" ]]; then ok "have $(basename "$2")"; return 0; fi
+  if curl -fsSL --retry 3 --retry-delay 2 -o "$2.part" "$1"; then
+    mv -f "$2.part" "$2"; chown "$DEPLOY_USER:$DEPLOY_USER" "$2"
+    ok "downloaded $(basename "$2")"
+  else
+    rm -f "$2.part"; warn "could not download $(basename "$2") — fetch it manually into $MODEL_DIR"
+  fi
+}
+
+SPK_BASE="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models"
+if [[ "$SPEAKER_MODEL" == /* ]]; then
+  [[ -s "$SPEAKER_MODEL" ]] && ok "speaker model: $SPEAKER_MODEL" \
+                            || warn "speaker model not found: $SPEAKER_MODEL"
+else
+  fetch_model "$SPK_BASE/$SPEAKER_MODEL" "$MODEL_DIR/$SPEAKER_MODEL"
+fi
+fetch_model "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
+            "$MODEL_DIR/silero_vad.onnx"
+
 # ── 5. systemd units ────────────────────────────────────────────────────────
 head "5. Services"
+# The unit files must be present. They used to exist only inside the release
+# tarball and not in the git tree at all, so a clone + documented install died
+# here on an unmatched glob under `set -e` — with the confusing message that
+# `cp` could not stat a path containing a literal '*'.
+[[ -d "$PKG_ROOT/services" ]] || die "no services/ directory at $PKG_ROOT/services"
+shopt -s nullglob
+UNIT_FILES=("$PKG_ROOT"/services/*.service)
+[[ ${#UNIT_FILES[@]} -gt 0 ]] || die "services/ contains no .service files"
+[[ -f "$PKG_ROOT/services/voicebm.target" ]] || die "services/voicebm.target is missing"
+
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 INSTALLED_UNITS=(); installed=0; skipped=0
-for s in "$PKG_ROOT"/services/*.service; do
+for s in "${UNIT_FILES[@]}"; do
   b="$(basename "$s")"
   cp "$s" "$TMP/$b"
   rewrite "$TMP/$b"

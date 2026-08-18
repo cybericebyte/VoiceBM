@@ -25,8 +25,19 @@ from watchdog.events import FileSystemEventHandler
 # MQTT Configuration
 # MQTT Configuration (centralized)
 import sys
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import (
+    BASE_DIR,
+    get_mqtt_config,
+    attach_availability,
+    publish_online,
+    discovery_defaults,
+)
+
+# Per-person entities live and die with this watcher. has_entity_name is what
+# turns the shared entity name "Voice" into binary_sensor.michael_voice rather
+# than a colliding binary_sensor.voice / voice_2 / voice_3.
+AVAILABILITY = discovery_defaults("enrollment")
 
 mqtt_config = get_mqtt_config()
 BROKER = mqtt_config['broker']
@@ -35,10 +46,10 @@ USER = mqtt_config['user']
 PASS = mqtt_config['password']
 
 # Directories
-ENROLL_DIR = Path("/home/user/voicebm/enroll")
-TRACKED_FILE = Path("/home/user/voicebm/meta/enrolled_devices.json")
-USER_SETTINGS_FILE = Path("/home/user/voicebm/meta/user_settings.json")
-DELETE_ENABLED_FILE = Path("/home/user/voicebm/meta/delete_enabled.json")
+ENROLL_DIR = (BASE_DIR / "enroll")
+TRACKED_FILE = (BASE_DIR / "meta" / "enrolled_devices.json")
+USER_SETTINGS_FILE = (BASE_DIR / "meta" / "user_settings.json")
+DELETE_ENABLED_FILE = (BASE_DIR / "meta" / "delete_enabled.json")
 
 # Current room this instance monitors
 CURRENT_ROOM = "living"
@@ -349,8 +360,14 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
         "state_topic": f"{person_id}/voice",
         "payload_on": "ON",
         "payload_off": "OFF",
+        # The active path (handler.py) only ever publishes ON — it has no idea
+        # when the person stopped talking. Without off_delay the sensor latches
+        # ON forever after the first utterance. HA flips it back itself after
+        # this many seconds of no further ON.
+        "off_delay": 5,
         "json_attributes_topic": f"{person_id}/voice/attributes",
-        "device": device
+        "device": device,
+        **AVAILABILITY,
     }
     
     # Publish voice sensor discovery
@@ -370,7 +387,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
         "payload_on": "ON",
         "payload_off": "OFF",
         "icon": "mdi:account-cancel",
-        "device": device
+        "device": device,
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -393,7 +411,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
         "icon": "mdi:gauge",
         "device": device,
         "unit_of_measurement": "",
-        "entity_category": "config"
+        "entity_category": "config",
+        **AVAILABILITY,
     }
     
     client.publish(
@@ -415,7 +434,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
             "payload_off": "OFF",
             "icon": "mdi:lock-open-alert",
             "entity_category": "config",
-            "device": device
+            "device": device,
+            **AVAILABILITY,
         }
         
         client.publish(
@@ -433,7 +453,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
             "payload_press": "PRESS",
             "icon": "mdi:delete-forever-outline",
             "entity_category": "config",
-            "device": device
+            "device": device,
+            **AVAILABILITY,
         }
         
         client.publish(
@@ -451,7 +472,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
             "state_topic": f"voicebm/thing/transform/{person_id}/name",
             "icon": "mdi:account-edit",
             "device": device,
-            "entity_category": "config"
+            "entity_category": "config",
+            **AVAILABILITY,
         }
         
         client.publish(
@@ -469,7 +491,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
             "payload_press": "PRESS",
             "icon": "mdi:account-convert",
             "device": device,
-            "entity_category": "config"
+            "entity_category": "config",
+            **AVAILABILITY,
         }
         
         client.publish(
@@ -489,7 +512,8 @@ def publish_person_device(client, person_id, display_name, is_new_device=False):
             "payload_off": "OFF",
             "icon": "mdi:account-multiple",
             "device": device,
-            "entity_category": "config"
+            "entity_category": "config",
+            **AVAILABILITY,
         }
         
         client.publish(
@@ -755,6 +779,7 @@ class EnrollmentHandler(FileSystemEventHandler):
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code == 0:
         print(f"[OK] Connected to MQTT broker at {BROKER}:{PORT}")
+        publish_online(client, "enrollment")
         # Subscribe to blocklist commands HERE on connect
         client.subscribe("voicebm/blocklist/+/set", qos=1)
         print("Subscribed to voicebm/blocklist/+/set")
@@ -1000,7 +1025,9 @@ def main():
     client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
     client.username_pw_set(USER, PASS)
     client.on_connect = on_connect
-    
+    # Must precede connect() — the will rides in the CONNECT packet.
+    attach_availability(client, "enrollment")
+
     try:
         client.connect(BROKER, PORT, 60)
     except Exception as e:

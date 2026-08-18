@@ -1,0 +1,17 @@
+# Optional add-on dependencies. NOT installed in the default image.
+#
+# Both add-ons pull PyTorch, which is ~2GB — more than double the size of the
+# whole base image. Keeping them out by default is why the core image is ~1GB
+# rather than ~3GB, and neither add-on is required for identity resolution.
+#
+# Build an image with them:
+#   docker build -t voicebm:addons --target cpu \
+#     --build-arg EXTRA_REQUIREMENTS=docker/requirements-addons.txt \
+#     -f docker/Dockerfile .
+#
+# Ambient (audio event detection, passive side) — MIT/ast-finetuned-audioset
+torch>=2.4
+transformers>=4.44
+
+# Emote (speech emotion recognition, active side) — FunAudioLLM/SenseVoiceSmall
+funasr>=1.1

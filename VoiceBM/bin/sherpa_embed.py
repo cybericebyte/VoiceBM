@@ -1,52 +1,52 @@
 #!/usr/bin/env python3
-import sys, wave, numpy as np
-import sherpa_onnx
+"""
+Standalone embedding CLI — debugging aid only.
 
-def load_wav_f32(path):
-    with wave.open(path, "rb") as w:
-        ch = w.getnchannels()
-        sr = w.getframerate()
-        sw = w.getsampwidth()
-        n = w.getnframes()
-        raw = w.readframes(n)
+Usage: sherpa_embed.py --model <onnx> --wav <in.wav> --out <out.txt>
 
-    # Supported widths: 16-bit or 32-bit PCM
-    if sw == 2:
-        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sw == 4:
-        pcm = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        raise RuntimeError(f"Unsupported sample width: {sw} bytes")
+NOTE: nothing in the VoiceBM service path calls this any more. It used to be
+invoked as a subprocess for every utterance, which paid Python startup plus a
+full ONNX session build (~1s) to do ~10ms of inference. Services now embed
+in-process via voicebm_models.
 
-    # Convert stereo → mono
-    if ch > 1:
-        pcm = pcm.reshape(-1, ch).mean(axis=1)
+Kept because "embed this one file and show me the vector" is a genuinely useful
+thing to be able to do when a match looks wrong. The output is L2-normalized,
+matching what the services store.
+"""
 
-    return sr, pcm
+import argparse
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+
 
 def main():
-    args = sys.argv
-    model = args[args.index("--model")+1]
-    wav   = args[args.index("--wav")+1]
-    out   = args[args.index("--out")+1]
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", help="override models.speaker_model for this run")
+    ap.add_argument("--wav", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--trim-lead-ms", type=int, default=0)
+    args = ap.parse_args()
 
-    sr, pcm = load_wav_f32(wav)
+    # Set before importing voicebm_models so the singleton builds with it.
+    if args.model:
+        os.environ["VOICEBM_SPEAKER_MODEL"] = args.model
 
-    cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-        model=model,
-        num_threads=1,
-        debug=False
-    )
-    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+    import voicebm_models
 
-    stream = extractor.create_stream()
-    stream.accept_waveform(sr, pcm)
-    stream.input_finished()
+    emb = voicebm_models.embed_wav(args.wav, trim_lead_ms=args.trim_lead_ms)
+    if emb is None:
+        print(f"error: could not embed {args.wav}", file=sys.stderr)
+        return 1
 
-    emb = extractor.compute(stream)
+    np.savetxt(args.out, emb)
+    print(f"{args.wav} -> {args.out}  dim={len(emb)} norm={np.linalg.norm(emb):.6f}")
+    return 0
 
-    with open(out, "w") as f:
-        f.write(" ".join(str(x) for x in emb))
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

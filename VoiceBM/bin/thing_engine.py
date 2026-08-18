@@ -19,14 +19,14 @@ import paho.mqtt.client as mqtt
 import re
 
 # Load configuration
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
-VOICEBM_BASE = Path("/home/user/voicebm")
+VOICEBM_BASE = BASE_DIR
 ENROLL_DIR = VOICEBM_BASE / "enroll"
 LOGS_DIR = VOICEBM_BASE / "logs"
 THING_LOG = LOGS_DIR / "thing_engine.log"

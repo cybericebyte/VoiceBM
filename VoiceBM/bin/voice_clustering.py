@@ -8,12 +8,16 @@ from pathlib import Path
 from collections import defaultdict
 from typing import List, Dict, Tuple
 
+import os, sys
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR
+
 # Configuration
-LOGS_FILE = Path("/home/user/voicebm/meta/logs.jsonl")
-EMB_DIR = Path("/home/user/voicebm/embeddings/living")
-META_LAB = Path("/home/user/voicebm/meta/labeled")
-PROCESSED_FILE = Path("/home/user/voicebm/meta/processed.txt")
-CLUSTER_CACHE = Path("/home/user/voicebm/meta/clusters.json")
+LOGS_FILE = (BASE_DIR / "meta" / "logs.jsonl")
+EMB_DIR = (BASE_DIR / "embeddings" / "living")
+META_LAB = (BASE_DIR / "meta" / "labeled")
+PROCESSED_FILE = (BASE_DIR / "meta" / "processed.txt")
+CLUSTER_CACHE = (BASE_DIR / "meta" / "clusters.json")
 
 # Clustering parameters
 SIMILARITY_THRESHOLD = 0.70  # Voices above this similarity are clustered together
@@ -61,7 +65,7 @@ def get_enrolled_persons() -> Dict[str, Dict]:
     Load enrolled persons and their embeddings.
     Returns dict of person_id -> {display_name, embeddings}
     """
-    enroll_dir = Path("/home/user/voicebm/enroll")
+    enroll_dir = (BASE_DIR / "enroll")
     persons = {}
     
     if not enroll_dir.exists():

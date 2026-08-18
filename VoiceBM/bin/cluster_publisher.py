@@ -36,8 +36,8 @@ except ImportError:
 # MQTT Configuration
 # MQTT Configuration (centralized)
 import sys
-sys.path.insert(0, '/home/user/voicebm')
-from voicebm_config import get_mqtt_config
+sys.path.insert(0, os.environ.get("VOICEBM_BASE", "/home/user/voicebm"))
+from voicebm_config import BASE_DIR, get_mqtt_config
 
 mqtt_config = get_mqtt_config()
 BROKER = mqtt_config['broker']
@@ -232,8 +232,8 @@ def handle_enroll_command(client, userdata, msg):
             }
             existing_samples = []
         
-        emb_src_dir = Path("/home/user/voicebm/embeddings/living")
-        rec_src_dir = Path("/home/user/voicebm/recordings/living")
+        emb_src_dir = (BASE_DIR / "embeddings" / "living")
+        rec_src_dir = (BASE_DIR / "recordings" / "living")
         
         import shutil
         enrolled_samples = []
@@ -298,13 +298,13 @@ def handle_enroll_command(client, userdata, msg):
         with open(metadata_file, 'w') as f:
             json.dump(metadata, f, indent=2)
         
-        processed_file = Path("/home/user/voicebm/meta/processed.txt")
+        processed_file = (BASE_DIR / "meta" / "processed.txt")
         processed_file.parent.mkdir(exist_ok=True)
         with open(processed_file, 'a') as f:
             for eid in enrolled_ids:
                 f.write(f"{eid}\n")
         
-        cache_file = Path("/home/user/voicebm/meta/clusters.json")
+        cache_file = (BASE_DIR / "meta" / "clusters.json")
         cache_file.unlink(missing_ok=True)
         
         print(f"âœ“ Enrolled {len(enrolled_samples)} samples for {display_name}")
@@ -353,13 +353,13 @@ def handle_reject_command(client, userdata, msg):
         samples = cluster['samples']
         event_ids = [s['id'] for s in samples]
         
-        processed_file = Path("/home/user/voicebm/meta/processed.txt")
+        processed_file = (BASE_DIR / "meta" / "processed.txt")
         processed_file.parent.mkdir(exist_ok=True)
         with open(processed_file, 'a') as f:
             for eid in event_ids:
                 f.write(f"{eid}\n")
         
-        cache_file = Path("/home/user/voicebm/meta/clusters.json")
+        cache_file = (BASE_DIR / "meta" / "clusters.json")
         cache_file.unlink(missing_ok=True)
         
         print(f"âœ“ Rejected {len(event_ids)} samples from cluster {cluster_id}")

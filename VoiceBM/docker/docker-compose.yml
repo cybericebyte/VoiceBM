@@ -1,0 +1,222 @@
+# =============================================================================
+# VoiceBM — full stack.
+#
+#   docker compose up -d                                       CPU everything
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.gpu.yml up -d             GPU ASR (recommended)
+#   docker compose --profile passive up -d                     + passive RTSP nodes
+#
+# GPU notes for a 6GB card (e.g. RTX A2000):
+#   The ASR model is the thing worth putting on the GPU. Parakeet TDT 0.6B v3 in
+#   fp16 is ~1.2GB and runs far above realtime, leaving ~4.5GB free for whatever
+#   else you are hosting. The speaker embedder stays on CPU by default because,
+#   resident, it costs ~15ms an utterance — moving it to the GPU would save
+#   single-digit milliseconds while competing for the VRAM the ASR wants.
+#   Set VOICEBM_SPEAKER_PROVIDER=cuda (and use the voicebm:cuda image) only if
+#   you have switched to one of the large resnet2xx speaker models.
+#
+# Requires the NVIDIA Container Toolkit on the host for any gpu profile:
+#   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/
+# =============================================================================
+
+x-voicebm-common: &voicebm-common
+  image: voicebm:${VOICEBM_TAG:-cpu}
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: ${VOICEBM_TARGET:-cpu}
+  restart: unless-stopped
+  environment: &voicebm-env
+    MQTT_BROKER: ${MQTT_BROKER:-mosquitto}
+    MQTT_PORT: "1883"
+    MQTT_USER: ${MQTT_USER:-voicebm}
+    MQTT_PASS: ${MQTT_PASS:?set MQTT_PASS in .env}
+    VOICEBM_SPEAKER_MODEL: ${VOICEBM_SPEAKER_MODEL:-wespeaker_en_voxceleb_resnet34_LM.onnx}
+    VOICEBM_SPEAKER_PROVIDER: ${VOICEBM_SPEAKER_PROVIDER:-cpu}
+    VOICEBM_SPEAKER_THREADS: ${VOICEBM_SPEAKER_THREADS:-4}
+    TZ: ${TZ:-UTC}
+  volumes:
+    - voicebm-data:/data
+    - voicebm-models:/models
+
+services:
+
+  # ── broker ────────────────────────────────────────────────────────────────
+  # Only here so `up` gives you a working stack from nothing. If Home Assistant
+  # already has a broker, delete both services and point MQTT_BROKER at it.
+
+  # Writes the password file before the broker starts. Without this the broker
+  # crash-loops on a missing pwfile, and because it never stays up you cannot
+  # exec into it to create one — a deadlock on first run.
+  mosquitto-init:
+    profiles: ["local-broker"]
+    image: eclipse-mosquitto:2
+    user: root
+    restart: "no"
+    environment:
+      MQTT_USER: ${MQTT_USER:-voicebm}
+      MQTT_PASS: ${MQTT_PASS:?set MQTT_PASS in .env}
+    volumes:
+      - mosquitto-data:/mosquitto/data
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        # Must be idempotent: this runs on every `up`, and `mosquitto_passwd -c`
+        # refuses to overwrite an existing file. Rewrite from scratch each time
+        # so .env stays the single source of truth for the credentials.
+        rm -f /mosquitto/data/passwd
+        mosquitto_passwd -c -b /mosquitto/data/passwd "$$MQTT_USER" "$$MQTT_PASS"
+        chown 1883:1883 /mosquitto/data/passwd
+        chmod 0600 /mosquitto/data/passwd
+        echo "[mosquitto-init] credentials written for $$MQTT_USER"
+
+  mosquitto:
+    profiles: ["local-broker"]
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    depends_on:
+      mosquitto-init:
+        condition: service_completed_successfully
+    ports:
+      - "${MQTT_BIND:-127.0.0.1}:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-log:/mosquitto/log
+
+  # ── ASR ───────────────────────────────────────────────────────────────────
+  # lmoe/wyoming-onnx-stt, running COMPLETELY UNMODIFIED. Nothing is copied into
+  # it and it is never rebuilt — VoiceBM sits in front of it as a Wyoming proxy
+  # rather than patching its internals, so it can be upgraded or swapped for any
+  # other Wyoming ASR freely.
+  #
+  # Not exposed to the host: Home Assistant talks to the `proxy` service, which
+  # reaches this over the compose network. Exposing it directly would bypass
+  # identity resolution entirely.
+  #
+  # Parakeet TDT 0.6B v3 is the default: on the Open ASR Leaderboard it beats
+  # Whisper large-v3 on English WER at roughly a third of the parameters. Use
+  # nemo-canary-1b-v2 for 25 EU languages (it is the upstream default, but it is
+  # larger — mind the VRAM budget in docker-compose.gpu.yml).
+  asr:
+    image: ${ASR_IMAGE:-lmo3/wyoming-onnx-stt:latest}
+    restart: unless-stopped
+    expose:
+      - "10300"
+    environment:
+      STT_URI: tcp://0.0.0.0:10300
+      STT_MODEL: ${ASR_MODEL:-nemo-parakeet-tdt-0.6b-v3}
+      STT_LANGUAGES: ${ASR_LANGUAGES:-en}
+      STT_DEFAULT_LANGUAGE: ${ASR_DEFAULT_LANGUAGE:-en}
+      STT_DEVICE: ${ASR_DEVICE:-cpu}
+      # STT_QUANTIZATION is deliberately NOT set here. Upstream validates it as
+      # a strict Literal["int8","fp16"], so an empty string is a startup crash —
+      # and compose cannot conditionally omit a key. Unset means fp32, which is
+      # the upstream default. The GPU overlay sets fp16; add it here yourself if
+      # you want int8 on CPU.
+      STT_DATA_DIR: /data
+      # VoiceBM already needs the full utterance for embedding, and Home
+      # Assistant has done its own endpointing before the audio arrives — a
+      # second VAD here would only re-segment what is already one utterance.
+      STT_VAD_ENABLED: "false"
+      # Zeroconf off: this must not advertise itself to Home Assistant, or HA
+      # would offer the raw ASR as a pipeline option and quietly skip identity.
+      STT_ZEROCONF: ""
+      STT_LOG_LEVEL: ${ASR_LOG_LEVEL:-INFO}
+    volumes:
+      - asr-models:/data
+
+  # ── the Wyoming endpoint Home Assistant points at ─────────────────────────
+  # Runs the biopsy, resolves identity, applies the gate, then forwards the
+  # audio to `asr` and returns the gated transcript. HA sees a normal ASR
+  # service and has no idea an identity stage is in the path.
+  proxy:
+    <<: *voicebm-common
+    command: ["proxy"]
+    depends_on:
+      asr:
+        condition: service_started
+    ports:
+      - "${PROXY_BIND:-0.0.0.0}:10300:10300"
+    environment:
+      <<: *voicebm-env
+      VB_ASR_HOST: asr
+      VB_ASR_PORT: "10300"
+      VB_LANGUAGES: ${ASR_LANGUAGES:-en}
+      # The proxy never embeds — the analyzer owns that.
+      VOICEBM_FETCH_MODELS: "0"
+
+  # For GPU, do NOT add a second ASR service — it would collide on port 10300.
+  # Layer the override instead:
+  #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+
+  # ── VoiceBM roles ─────────────────────────────────────────────────────────
+  # One image, one process each. Same split the systemd units use.
+
+  analyzer:
+    <<: *voicebm-common
+    command: ["analyzer"]
+    # On-demand microphone ingest. The listener sits idle until the sender
+    # script connects, so leaving this enabled costs nothing — the script is
+    # what decides when VoiceBM is listening. See docker/windows-mic-feed.ps1.
+    environment:
+      <<: *voicebm-env
+      VOICEBM_MIC_PORT: "${MIC_PORT:-10400}"
+    ports:
+      - "${MIC_BIND:-0.0.0.0}:10400:10400"
+
+  publisher:
+    <<: *voicebm-common
+    command: ["publisher"]
+    environment:
+      <<: *voicebm-env
+      # The publisher never embeds — skip building the ONNX session in it.
+      VOICEBM_FETCH_MODELS: "0"
+
+  enrollment:
+    <<: *voicebm-common
+    command: ["enrollment"]
+
+  dashboard:
+    <<: *voicebm-common
+    command: ["dashboard"]
+    ports:
+      - "${DASHBOARD_BIND:-0.0.0.0}:5000:5000"
+
+  audio:
+    <<: *voicebm-common
+    command: ["audio"]
+    ports:
+      - "${AUDIO_BIND:-127.0.0.1}:9090:9090"
+
+  bridge:
+    <<: *voicebm-common
+    command: ["bridge"]
+    ports:
+      - "${BRIDGE_BIND:-0.0.0.0}:8005:8005"
+    environment:
+      <<: *voicebm-env
+      # Points at the PROXY, not the raw ASR — bridge traffic must run the same
+      # identity pipeline as native speech, which is what the Transcript
+      # Preferred switch exists to gate.
+      WYOMING_HOST: ${WYOMING_HOST:-proxy}
+      WYOMING_PORT: "10300"
+      VOICEBM_FETCH_MODELS: "0"
+
+  # ── passive RTSP nodes (optional) ─────────────────────────────────────────
+  # A node is an ALWAYS-ON audio source, one container each, for continuous
+  # background listening. Not needed for the on-demand microphone feed — that
+  # goes straight into the analyzer (see VOICEBM_MIC_PORT above).
+  #
+  # node-living:
+  #   <<: *voicebm-common
+  #   profiles: ["passive"]
+  #   command: ["node", "living"]
+
+volumes:
+  voicebm-data:
+  voicebm-models:
+  asr-models:
+  mosquitto-data:
+  mosquitto-log:

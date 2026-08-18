@@ -1,0 +1,75 @@
+# =============================================================================
+# GPU overlay. Layer it on top of the base compose file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# This modifies the existing `asr` service rather than adding a second one, so
+# there is no port-10300 collision and no second copy of the model in VRAM.
+#
+# Requires the NVIDIA Container Toolkit on the host:
+#   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/
+# Verify it works before starting the stack:
+#   docker run --rm --gpus all nvidia/cuda:12.6.2-base-ubuntu24.04 nvidia-smi
+#
+# ── VRAM budget on a 6GB card (RTX A2000) ───────────────────────────────────
+#   Parakeet TDT 0.6B v3, fp16   ~1.2 GB   <- the default below
+#   Parakeet TDT 0.6B v3, int8   ~0.5 GB
+#   Canary 1B v2,          fp16  ~2.2 GB
+#
+# With the fp16 default that leaves roughly 4.5 GB. Enough for a 3-4B LLM at Q4
+# alongside; NOT enough for a 7-8B at Q4 (~5 GB) plus ASR. Drop to int8 if you
+# need the extra gigabyte.
+#
+# TensorRT (STT_TENSORRT=true) needs its workspace on top of the model during
+# engine build — keep STT_TRT_WORKSPACE_GB well under what is free, or the build
+# will OOM on a 6GB card. 2GB is a safe starting point.
+#
+# The speaker embedder stays on the CPU deliberately — resident, it costs ~15ms
+# an utterance on a Ryzen 5700, so moving it to the GPU would save single-digit
+# milliseconds while competing for the VRAM the ASR actually needs. Only switch
+# VOICEBM_SPEAKER_PROVIDER to cuda if you have moved to one of the large
+# resnet2xx speaker models AND have VRAM to spare (see the voicebm-gpu section
+# at the bottom, commented out).
+# =============================================================================
+
+services:
+
+  asr:
+    environment:
+      STT_DEVICE: cuda
+      # fp16 halves VRAM at negligible accuracy cost and is the right default on
+      # a 6GB card. Use int8 (~500MB) if you also want a sizeable LLM resident;
+      # drop the line entirely for fp32 if you have the headroom.
+      STT_QUANTIZATION: ${ASR_QUANTIZATION:-fp16}
+      # TensorRT builds an optimised engine on first run — several minutes of
+      # startup, faster inference after. The engine is cached in the asr-models
+      # volume, so the cost is paid once. Off by default: it makes the first
+      # start look hung.
+      STT_TENSORRT: ${ASR_TENSORRT:-false}
+      STT_TRT_WORKSPACE_GB: ${ASR_TRT_WORKSPACE_GB:-2}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Uncomment to also run the speaker embedder on the GPU. Requires building the
+  # cuda image target:  VOICEBM_TARGET=cuda VOICEBM_TAG=cuda docker compose build
+  #
+  # analyzer:
+  #   image: voicebm:cuda
+  #   environment:
+  #     VOICEBM_SPEAKER_PROVIDER: cuda
+  #     NVIDIA_VISIBLE_DEVICES: all
+  #     NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: 1
+  #             capabilities: [gpu]
