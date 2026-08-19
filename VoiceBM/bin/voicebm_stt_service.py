@@ -46,6 +46,7 @@ from voicebm_config import (
     get_auto_enroll_config,
     get_training_mode,
     get_greet_config,
+    get_unknown_speaker_policy,
     BASE_DIR,
 )
 import voicebm_models
@@ -1551,6 +1552,25 @@ def publish_discovery(client):
     print(f"  Initialized auto-enroll threshold: {auto_cfg['threshold']} "
           f"({'OFF' if auto_cfg['threshold'] <= 0 else 'ON'})")
 
+    reject_config = {
+        "name": "Reject Unknown Speakers",
+        "unique_id": "voicebm_reject_unknown",
+        "command_topic": "voicebm/unknown_speaker_policy/set",
+        "state_topic": "voicebm/unknown_speaker_policy",
+        "payload_on": "decline",
+        "payload_off": "allow",
+        "icon": "mdi:shield-account-outline",
+        "device": device,
+        **AVAILABILITY,
+    }
+    client.publish(
+        f"{discovery_prefix}/switch/voicebm_reject_unknown/config",
+        json.dumps(reject_config), qos=1, retain=True,
+    )
+    _policy, _ = get_unknown_speaker_policy()
+    client.publish("voicebm/unknown_speaker_policy", _policy, qos=1, retain=True)
+    print(f"  Initialized unknown-speaker policy: {_policy}")
+
     declined_config = {
         "name": "Unknown Speaker Declined",
         "unique_id": "voicebm_unknown_declined",
@@ -2376,6 +2396,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
             client.subscribe("voicebm/gallery_max/set", qos=1)
             client.subscribe("voicebm/auto_enroll/threshold/set", qos=1)
             client.subscribe("voicebm/training_mode/set", qos=1)
+            client.subscribe("voicebm/unknown_speaker_policy/set", qos=1)
             print("Subscribed to active threshold control")
 
             client.subscribe("+/threshold_override/set", qos=1)
@@ -2683,8 +2704,34 @@ def _handle_command(client, userdata, msg):
         handle_auto_enroll_threshold_set(client, userdata, msg)
     elif topic == "voicebm/training_mode/set":
         handle_training_mode_set(client, userdata, msg)
+    elif topic == "voicebm/unknown_speaker_policy/set":
+        handle_reject_unknown_set(client, userdata, msg)
     elif topic.endswith("/threshold_override/set"):
         handle_person_threshold_set(client, userdata, msg)
+
+
+def handle_reject_unknown_set(client, userdata, msg):
+    """Toggle whether unidentified speakers are refused outright.
+
+    OFF (the shipping default) means anyone can talk to the assistant, which is
+    how a voice setup normally behaves. ON substitutes a sentinel phrase for the
+    transcript so an unconditional sentence-triggered automation can decline
+    before the conversation agent is ever invoked.
+
+    Worth being deliberate about: with this on, the gate is your identification
+    accuracy. Anyone scoring below the matching threshold is refused -- including
+    an enrolled person speaking quietly, from across the room, or with a cold.
+    """
+    try:
+        raw = msg.payload.decode("utf-8").strip().lower()
+        policy = "decline" if raw in ("decline", "on", "true", "1") else "allow"
+        update_voicebm_config_key("unknown_speaker_policy", policy)
+        client.publish("voicebm/unknown_speaker_policy", policy, qos=1, retain=True)
+        print(f"[policy] unknown speakers -> {policy}"
+              + (" (unidentified speech will be refused)" if policy == "decline"
+                 else " (anyone may speak)"))
+    except Exception as e:
+        print(f"Failed to set unknown-speaker policy: {e}")
 
 
 def handle_training_mode_set(client, userdata, msg):

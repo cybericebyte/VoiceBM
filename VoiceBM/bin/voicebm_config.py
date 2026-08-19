@@ -64,6 +64,17 @@ DEFAULT_MODELS = {
     "vad_threshold":    0.5,
     "vad_min_silence_s": 0.35,
     "vad_min_speech_s":  0.25,
+    # Level-normalize audio before embedding. The speaker model is not
+    # amplitude invariant: the same voice recorded 20dB quieter scores 0.52
+    # instead of 0.83 against its own gallery, i.e. below any sensible
+    # threshold. Normalizing removes the dependence entirely.
+    #
+    # Changing this invalidates existing embeddings, because the gallery and
+    # the probe must be prepared the same way. Run bin/voicebm_reembed.py after
+    # flipping it -- the enrollment recordings are kept precisely so this is
+    # possible without asking anyone to re-enrol.
+    "normalize_audio":   True,
+    "target_dbfs":       -30.0,
 }
 
 

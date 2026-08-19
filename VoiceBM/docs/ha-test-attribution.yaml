@@ -1,0 +1,77 @@
+# VoiceBM -- prove that identity attribution is working.
+#
+# Paste into Settings > Automations > Create Automation > Edit in YAML,
+# then say "who am I".
+#
+# This dumps what Home Assistant actually has, rather than assuming. There is
+# NO {{ user_name }} variable in Home Assistant templates -- only
+# context.user_id, which is a UUID with no built-in lookup to a name. So this
+# reads the UUID from the turn and resolves the name from VoiceBM's own sensor.
+#
+# What you should hear:
+#
+#   integration working : "You are Michael, user id 1a2b... , confidence 0.87"
+#   not attributed      : "...no user id on this turn" -- check the component
+#                          log; it says exactly why (confidence, mapping, age)
+#   wrong person named  : STOP. Cross-attribution means one person can act as
+#                          another by voice. Raise the confidence threshold.
+
+alias: VoiceBM - who am I (attribution test)
+description: >-
+  Diagnostic. Reports the user id Home Assistant has for this turn and the
+  speaker VoiceBM reported, so you can confirm the two agree.
+mode: single
+
+triggers:
+  - trigger: conversation
+    command:
+      - "who am I"
+      - "who is speaking"
+
+# No conditions -- a sentence trigger whose conditions block it returns an
+# empty response rather than falling through, which would look like a failure
+# of the integration rather than of the automation.
+
+actions:
+  - variables:
+      # The turn's context, as the conversation trigger exposes it.
+      uid: "{{ trigger.user_input.context.user_id | default('') }}"
+      sess: sensor.voice_biometrics_speaker_session
+  - set_conversation_response: >-
+      {% set who = state_attr(sess, 'display_name') %}
+      {% set conf = state_attr(sess, 'confidence') %}
+      {% if uid %}
+        You are {{ who | default('someone', true) }}.
+        User id {{ uid[:8] }}, confidence {{ conf | default('unknown', true) }}.
+      {% else %}
+        There is no user id on this turn.
+        VoiceBM thinks you are {{ who | default('nobody', true) }}
+        at confidence {{ conf | default('unknown', true) }}.
+      {% endif %}
+
+---
+# ── If the above reports no user id ─────────────────────────────────────────
+# Turn on debug logging and speak again. The component logs exactly which gate
+# it failed, so you do not have to guess:
+#
+# configuration.yaml:
+#   logger:
+#     default: info
+#     logs:
+#       custom_components.voicebm: debug
+#
+#   "Attributed turn to Michael ..."            working
+#   "... below 0.800 - not attributing"         lower the threshold
+#   "... no Home Assistant user is mapped"      finish step 2 of setup
+#   "identity is 42.1s old ..."                 stale sensor or MQTT lag
+
+# ── Fallback if trigger.user_input.context is not exposed ───────────────────
+# Home Assistant changes what the conversation trigger exposes between
+# releases. If `uid` comes out empty even when the component log says it
+# attributed the turn, dump the whole trigger to see where the context landed:
+#
+# actions:
+#   - action: persistent_notification.create
+#     data:
+#       title: VoiceBM trigger dump
+#       message: "{{ trigger | to_json }}"

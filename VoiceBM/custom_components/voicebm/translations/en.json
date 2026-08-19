@@ -1,0 +1,43 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "VoiceBM",
+        "description": "VoiceBM identifies who is speaking. This wraps a conversation agent so each turn runs as that person in Home Assistant, which makes {{ user_name }} resolve and per-user permissions apply.",
+        "data": {
+          "conversation_entity": "Conversation agent to wrap",
+          "session_entity": "VoiceBM speaker session sensor",
+          "min_confidence": "Minimum confidence to attribute a request",
+          "max_age_seconds": "Maximum age of an identification",
+          "inject_prompt": "Also tell the agent who it is speaking with"
+        },
+        "data_description": {
+          "min_confidence": "Higher than your matching threshold. This decides whose permissions a request runs with, so a wrong answer lets one person act as another by voice.",
+          "max_age_seconds": "Older identifications are ignored, so a request is never attributed to whoever happened to speak last.",
+          "inject_prompt": "Adds the speaker's name to the agent's system prompt. Useful for LLM agents; harmless for local intents."
+        }
+      },
+      "users": {
+        "title": "Match people to Home Assistant users",
+        "description": "VoiceBM knows these people: {people}.\n\nChoose which Home Assistant user each one is. Anyone you leave blank still gets recognised, but their requests are not attributed to any user — which is the safe default if you are unsure.",
+        "data": {}
+      }
+    },
+    "abort": {
+      "already_configured": "VoiceBM is already set up"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "VoiceBM options",
+        "description": "Adjust the thresholds, or map people enrolled since setup.",
+        "data": {
+          "min_confidence": "Minimum confidence to attribute a request",
+          "max_age_seconds": "Maximum age of an identification",
+          "inject_prompt": "Also tell the agent who it is speaking with"
+        }
+      }
+    }
+  }
+}

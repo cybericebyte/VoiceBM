@@ -584,3 +584,58 @@ def test_unknown_policy_blank_sentinel_falls_back():
                                "unknown_speaker_sentinel": "   "}})
     _, sentinel = voicebm_config.get_unknown_speaker_policy()
     assert sentinel == "voicebm unknown speaker"
+
+
+# ── level normalization ─────────────────────────────────────────────────────
+# The speaker model is not amplitude invariant. Measured on a real gallery,
+# the same speaker 20dB quieter scored 0.52 instead of 0.83 -- below the
+# matching threshold, so a person who steps back from the microphone is
+# refused as a stranger. These pin the mechanism that removes that.
+
+def _models():
+    return pytest.importorskip("voicebm_models", reason="numpy/sherpa missing")
+
+
+def test_normalize_volume_hits_target_level():
+    m = _models()
+    rng = np.random.default_rng(0)
+    quiet = (rng.standard_normal(16000) * 0.001).astype(np.float32)
+
+    out = m.normalize_volume(quiet, target_dbfs=-30.0)
+    rms_db = 20 * np.log10(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+    assert rms_db == pytest.approx(-30.0, abs=0.5)
+
+
+def test_normalize_volume_is_level_invariant():
+    """The whole point: differently-scaled copies of one signal must come out
+    the same, so gallery and probe land in the same place regardless of how
+    loud the speaker was."""
+    m = _models()
+    rng = np.random.default_rng(1)
+    base = (rng.standard_normal(16000) * 0.05).astype(np.float32)
+
+    ref = m.normalize_volume(base)
+    for gain_db in (-30, -20, -12, -6, 6):
+        scaled = (base * (10 ** (gain_db / 20))).astype(np.float32)
+        out = m.normalize_volume(scaled)
+        # Same direction, to within clipping.
+        cos = float(out @ ref / (np.linalg.norm(out) * np.linalg.norm(ref)))
+        assert cos > 0.999, f"{gain_db}dB copy diverged (cos={cos:.5f})"
+
+
+def test_normalize_volume_survives_silence():
+    """Digital silence has no level to normalize to -- must not divide by zero
+    or return NaNs that would poison an embedding."""
+    m = _models()
+    silence = np.zeros(16000, dtype=np.float32)
+    out = m.normalize_volume(silence)
+    assert np.all(np.isfinite(out))
+    assert np.allclose(out, 0.0)
+
+
+def test_normalize_volume_clamps_to_valid_range():
+    m = _models()
+    loud = (np.ones(16000) * 0.9).astype(np.float32)
+    out = m.normalize_volume(loud, target_dbfs=0.0)
+    assert out.max() <= 1.0 and out.min() >= -1.0
+    assert out.dtype == np.float32
