@@ -23,7 +23,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
-from homeassistant.helpers import selector
+from homeassistant.helpers import entity_registry as er, selector
 
 from .const import (
     CONF_CONVERSATION_ENTITY,
@@ -48,10 +48,21 @@ async def _enrolled_people(hass) -> list[str]:
     Derived from the per-person blocklist switches VoiceBM publishes via MQTT
     discovery -- one exists for every enrolled person, so the list stays in step
     with enrollment without this integration talking to VoiceBM directly.
+
+    Read from the registry's unique_id, which VoiceBM sets to
+    "{person_id}_blocklist" verbatim, and NOT from the entity_id: Home
+    Assistant builds that from the device name (the display name) plus the
+    entity name, so person_id "michael" with display name "Michael Arthur"
+    becomes switch.michael_arthur_blocklist. Keying the map on that would give
+    an id VoiceBM never reports, and attribution would silently never fire
+    while the setup looked complete.
     """
     people: set[str] = set()
-    for state in hass.states.async_all("switch"):
-        uid = state.entity_id.rsplit(".", 1)[-1]
+    registry = er.async_get(hass)
+    for entry in registry.entities.values():
+        if entry.domain != "switch" or entry.platform != "mqtt":
+            continue
+        uid = entry.unique_id or ""
         if uid.endswith("_blocklist"):
             people.add(uid[: -len("_blocklist")])
 
@@ -91,6 +102,12 @@ class VoiceBMConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Pick the agent to wrap and the confidence bar."""
+        # One entry per install: the wrapper is configured by which agent it
+        # wraps, and a second entry would add a second conversation entity
+        # fighting over the same session sensor.
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+
         if user_input is not None:
             self._data.update(user_input)
             return await self.async_step_users()
@@ -193,11 +210,21 @@ class VoiceBMOptionsFlow(OptionsFlow):
         )
 
         if user_input is not None:
-            mapping = {
-                p: user_input.pop(p) for p in list(people) if user_input.get(p)
-            }
+            # Start from what is already stored, so people this flow could not
+            # SEE are not silently unmapped. `people` comes from MQTT discovery;
+            # right after a restart, or during a broker hiccup, it can be empty
+            # -- and rebuilding the map from it alone would wipe every mapping
+            # the moment somebody opened options and pressed Submit.
+            mapping = dict(current_map)
             for p in people:
-                user_input.pop(p, None)
+                chosen = user_input.pop(p, None)
+                if chosen:
+                    mapping[p] = chosen
+                else:
+                    # Present in the form and deliberately left blank: that is
+                    # an explicit "do not attribute this person" and must clear
+                    # any existing entry.
+                    mapping.pop(p, None)
             return self.async_create_entry(
                 data={**user_input, CONF_USER_MAP: mapping}
             )

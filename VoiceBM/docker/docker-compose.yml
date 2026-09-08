@@ -110,11 +110,16 @@ services:
       STT_LANGUAGES: ${ASR_LANGUAGES:-en}
       STT_DEFAULT_LANGUAGE: ${ASR_DEFAULT_LANGUAGE:-en}
       STT_DEVICE: ${ASR_DEVICE:-cpu}
-      # STT_QUANTIZATION is deliberately NOT set here. Upstream validates it as
-      # a strict Literal["int8","fp16"], so an empty string is a startup crash —
-      # and compose cannot conditionally omit a key. Unset means fp32, which is
-      # the upstream default. The GPU overlay sets fp16; add it here yourself if
-      # you want int8 on CPU.
+      # int8 by default: Parakeet 0.6B at fp32 is ~2.2GB resident, which was
+      # ~88% of the whole stack's memory. int8 brings that down substantially
+      # for a negligible accuracy cost on English commands. Valid values are
+      # EXACTLY int8 or fp16 -- upstream validates strictly and an empty value
+      # is a startup crash, so this cannot be made conditional in compose.
+      STT_QUANTIZATION: ${ASR_QUANTIZATION:-int8}
+      # The GPU overlay reads a SEPARATE variable (ASR_QUANTIZATION_GPU,
+      # defaulting to fp16) rather than this one. Sharing a variable meant
+      # whichever value .env happened to set applied to both, so setting int8
+      # for CPU silently took fp16 away from the GPU too.
       STT_DATA_DIR: /data
       # VoiceBM already needs the full utterance for embedding, and Home
       # Assistant has done its own endpointing before the audio arrives — a

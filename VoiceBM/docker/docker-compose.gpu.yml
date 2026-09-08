@@ -38,9 +38,10 @@ services:
     environment:
       STT_DEVICE: cuda
       # fp16 halves VRAM at negligible accuracy cost and is the right default on
-      # a 6GB card. Use int8 (~500MB) if you also want a sizeable LLM resident;
-      # drop the line entirely for fp32 if you have the headroom.
-      STT_QUANTIZATION: ${ASR_QUANTIZATION:-fp16}
+      # a 6GB card. Use int8 (~500MB) if you also want a sizeable LLM resident.
+      # Its own variable, not the base file's ASR_QUANTIZATION: the CPU and GPU
+      # defaults differ, so one shared value cannot express both.
+      STT_QUANTIZATION: ${ASR_QUANTIZATION_GPU:-fp16}
       # TensorRT builds an optimised engine on first run — several minutes of
       # startup, faster inference after. The engine is cached in the asr-models
       # volume, so the cost is paid once. Off by default: it makes the first

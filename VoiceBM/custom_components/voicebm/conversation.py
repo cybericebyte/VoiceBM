@@ -40,6 +40,7 @@ from homeassistant.components.conversation import (
     ConversationResult,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import MATCH_ALL
 from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.intent import IntentResponse, IntentResponseErrorCode
@@ -98,8 +99,17 @@ class VoiceBMConversationEntity(ConversationEntity, AbstractConversationAgent):
 
     @property
     def supported_languages(self) -> list[str] | str:
+        # MATCH_ALL rather than the wrapped agent's own list. This property is
+        # read during Home Assistant startup, when the wrapped agent may not
+        # exist yet -- and an empty list there makes the pipeline reject the
+        # request as an unsupported language, which looks like a broken
+        # integration rather than a not-ready one. Delegating the language
+        # decision to the wrapped agent (which fails the turn with its own,
+        # accurate error) is the better failure mode.
         agent = conversation.async_get_agent(self.hass, self._wrapped_entity_id)
-        return agent.supported_languages if agent else []
+        if agent is None:
+            return MATCH_ALL
+        return agent.supported_languages
 
     # ── identity ────────────────────────────────────────────────────────────
 
@@ -120,7 +130,13 @@ class VoiceBMConversationEntity(ConversationEntity, AbstractConversationAgent):
         # the timestamp inside the payload: that one comes from VoiceBM's clock,
         # and a few seconds of drift between two machines would either expire
         # good identities or accept stale ones.
-        age = (dt_util.utcnow() - state.last_changed).total_seconds()
+        #
+        # last_updated, NOT last_changed. The sensor's state string is the
+        # display name, so two utterances in a row from the same person leave
+        # it unchanged and last_changed frozen at the first one -- attribution
+        # would silently stop mid-conversation. The attributes (ts_iso,
+        # confidence) do change every utterance, which moves last_updated.
+        age = (dt_util.utcnow() - state.last_updated).total_seconds()
         max_age = float(self._opt(CONF_MAX_AGE, DEFAULT_MAX_AGE))
         if age > max_age:
             _LOGGER.debug("VoiceBM identity is %.1fs old (max %.1fs) — ignoring",
@@ -135,6 +151,14 @@ class VoiceBMConversationEntity(ConversationEntity, AbstractConversationAgent):
             confidence = 0.0
 
         if not person_id:
+            # VoiceBM publishes this sensor for EVERY utterance, including ones
+            # it could not identify (person_id null). That is what makes the
+            # freshness window mean "nobody was recognised on this turn" rather
+            # than "nobody has spoken lately" -- without it, an unidentified
+            # guest speaking seconds after a household member would inherit
+            # that member's identity and permissions.
+            _LOGGER.debug("VoiceBM did not identify this speaker — "
+                          "passing the turn through unattributed")
             return None, None, confidence
 
         min_conf = float(self._opt(CONF_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE))

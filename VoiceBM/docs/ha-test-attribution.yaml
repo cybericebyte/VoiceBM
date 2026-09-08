@@ -49,7 +49,6 @@ actions:
         at confidence {{ conf | default('unknown', true) }}.
       {% endif %}
 
----
 # ── If the above reports no user id ─────────────────────────────────────────
 # Turn on debug logging and speak again. The component logs exactly which gate
 # it failed, so you do not have to guess:

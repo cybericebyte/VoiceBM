@@ -73,6 +73,10 @@ DEFAULT_MODELS = {
     # the probe must be prepared the same way. Run bin/voicebm_reembed.py after
     # flipping it -- the enrollment recordings are kept precisely so this is
     # possible without asking anyone to re-enrol.
+    #
+    # The recipe is stamped next to the gallery and checked on load, so the
+    # analyzer prints exactly that instruction instead of quietly matching
+    # worse. See voicebm_models.check_embedding_recipe.
     "normalize_audio":   True,
     "target_dbfs":       -30.0,
 }

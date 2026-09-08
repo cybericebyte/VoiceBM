@@ -110,10 +110,16 @@ def main():
 
     for person_dir in people:
         # Guard against a half-finished run leaving a mixed gallery.
-        if args.apply:
+        #
+        # Only for directories that actually have embeddings: enroll/ picks up
+        # recordings-only and stray directories, and copying a path that is not
+        # there would abort the run partway, leaving exactly the half-converted
+        # gallery this backup exists to make recoverable.
+        emb_dir = person_dir / "embeddings"
+        if args.apply and emb_dir.is_dir():
             backup = person_dir / "embeddings.pre-reembed"
             if not backup.exists():
-                shutil.copytree(person_dir / "embeddings", backup)
+                shutil.copytree(emb_dir, backup)
 
         u, s, drift = reembed_person(person_dir, apply=args.apply)
         total_u += u
@@ -127,6 +133,12 @@ def main():
                   f"min={np.min(drift):.4f}")
         else:
             print(f"  {name:<20} {u:>3} re-embedded, {s} skipped")
+
+    if args.apply and total_u:
+        # Stamp the recipe these embeddings were just built with, so the
+        # analyzer can tell on load whether the gallery still matches how it
+        # prepares live audio.
+        voicebm_models.stamp_embedding_recipe(enroll)
 
     print(f"\n  total: {total_u} re-embedded, {total_s} skipped")
     if all_drift:

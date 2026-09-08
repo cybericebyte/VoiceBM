@@ -558,6 +558,26 @@ def load_gallery():
             cents[(sid, name)] = (c / n).astype(np.float32)
 
     print(f"Loaded {len(cents)} enrolled speakers")
+
+    if cents:
+        # A changed speaker model is caught by the dimension check in
+        # identify_speaker(). A changed PREPROCESSING recipe is not -- the
+        # vectors stay the same length and matching just quietly gets worse.
+        status, stored, current = voicebm_models.check_embedding_recipe(ENROLL_DIR)
+        if status == "mismatch":
+            print("  [gallery] WARNING: these embeddings were built with a "
+                  "different recipe than the one now in use.")
+            print(f"            gallery: {stored}")
+            print(f"            current: {current}")
+            print("            Matching will be degraded until they agree. Run "
+                  "bin/voicebm_reembed.py --apply (the enrollment recordings "
+                  "are kept for exactly this), or put the old settings back.")
+        elif status == "unstamped":
+            print("  [gallery] note: no recipe recorded for these embeddings — "
+                  "they predate the stamp, so preprocessing changes cannot be "
+                  "verified. bin/voicebm_reembed.py --apply rebuilds and stamps "
+                  "them.")
+
     return build_gallery_index(cents)
 
 
@@ -910,8 +930,9 @@ _last_seen = {}
 _last_seen_lock = threading.Lock()
 
 
-def publish_speaker_session(client, speaker_id, display_name, confidence):
-    """Publish whether this speaker is RETURNING after a period of silence.
+def publish_speaker_session(client, speaker_id, display_name, confidence,
+                            request_id=None):
+    """Publish who is speaking, and whether they are RETURNING after silence.
 
     Home Assistant gets one sensor carrying the name, how long they were away,
     and a should_greet flag. VoiceBM decides who and when; HA decides what to
@@ -920,12 +941,32 @@ def publish_speaker_session(client, speaker_id, display_name, confidence):
 
     should_greet is deliberately conservative — see greet_min_confidence in
     voicebm_config. Silence is a much cheaper mistake than the wrong name.
-    """
-    if not speaker_id:
-        return
 
+    Published for EVERY utterance, including ones nobody was identified in
+    (person_id null). That matters beyond the greeting: the topic is retained,
+    and the HA conversation wrapper decides whether to run a voice request with
+    someone's permissions based on how recently this sensor updated. Staying
+    quiet on an unidentified speaker would leave the previous person's name
+    standing, so a guest talking seconds after a household member would inherit
+    that member's identity. An explicit "not identified" update closes that.
+    """
     cfg = get_greet_config()
     now = time.time()
+
+    if not speaker_id:
+        payload = {
+            "person_id": None,
+            "display_name": display_name or "user",
+            "confidence": round(float(confidence or 0.0), 4),
+            "should_greet": False,
+            "seconds_away": None,
+            "first_seen_this_session": False,
+            "greet_after_seconds": int(cfg["after_seconds"]),
+            "request_id": request_id,
+            "ts_iso": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        }
+        client.publish("voicebm/speaker_session", json.dumps(payload), qos=1, retain=True)
+        return
 
     with _last_seen_lock:
         previous = _last_seen.get(speaker_id)
@@ -945,6 +986,7 @@ def publish_speaker_session(client, speaker_id, display_name, confidence):
         "seconds_away": None if away is None else int(away),
         "first_seen_this_session": first_ever,
         "greet_after_seconds": int(cfg["after_seconds"]),
+        "request_id": request_id,
         "ts_iso": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
     }
     client.publish("voicebm/speaker_session", json.dumps(payload), qos=1, retain=True)
@@ -1053,6 +1095,7 @@ def maybe_auto_enroll(client, userdata, speaker_id, display_name, confidence,
 
             np.savetxt(emb_dst, embedding)
             shutil.copy2(audio_path, rec_dst)
+            voicebm_models.stamp_embedding_recipe(ENROLL_DIR)
 
             now = datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
             metadata.setdefault("samples", []).append({
@@ -1709,6 +1752,7 @@ def handle_pending_enroll(client, userdata, msg):
         try:
             shutil.move(str(emb_src), str(emb_dst))
             shutil.move(str(wav_src), str(rec_dst))
+            voicebm_models.stamp_embedding_recipe(ENROLL_DIR)
             print(f"Moved files to enrollment: {event_id}")
         except Exception as e:
             print(f"Failed to move files: {e}")
@@ -2158,7 +2202,8 @@ def handle_analysis_request(client, userdata, msg):
             # Returning-speaker signal. Sits here, inside should_publish_active,
             # so it fires exactly once per utterance — the biopsy and the
             # full-audio pass must not both reset the timer.
-            publish_speaker_session(client, speaker_id, display_name, confidence)
+            publish_speaker_session(client, speaker_id, display_name, confidence,
+                                    request_id=request_id)
             
             # Write active state to filesystem for dashboard (Flask/OpenWebUI multi-platform sync)
             write_active_state_file(speaker_id, display_name, confidence, decision)

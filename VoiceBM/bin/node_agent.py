@@ -245,6 +245,10 @@ def run_node(node_id):
             emb_path = emb_dir / f"{base}.txt"
             write_wav(wav_path, seg)
             np.savetxt(emb_path, embedding)
+            # Record how this embedding was prepared, so a later preprocessing
+            # change is caught on gallery load instead of silently degrading
+            # matching (see voicebm_models.check_embedding_recipe).
+            voicebm_models.stamp_embedding_recipe(emb_dir)
 
             with open(log_path, "a") as f:
                 f.write(json.dumps({

@@ -151,3 +151,50 @@ def test_component_files_are_wellformed():
     # No third-party requirements: identity arrives over MQTT, which Home
     # Assistant already speaks.
     assert manifest["requirements"] == []
+
+# ── source-level invariants ─────────────────────────────────────────────────
+# Home Assistant is not installed, so these two cannot be exercised through the
+# real classes. Both are silent-failure bugs that were shipped once, so they are
+# pinned against the source rather than left to a code review to catch again.
+
+def _component_source(name):
+    import io
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "custom_components" / "voicebm"
+    if not root.is_dir():
+        pytest.skip("component not present")
+    return io.open(root / name, encoding="utf-8").read()
+
+
+def test_freshness_is_measured_from_last_updated():
+    """last_changed freezes when the same person speaks twice in a row.
+
+    The sensor's state string is the display name, so a second utterance from
+    the same speaker changes only the attributes. Measuring age from
+    last_changed made attribution stop after max_age of one person talking.
+    """
+    src = _component_source("conversation.py")
+    assert "state.last_updated" in src
+    assert "state.last_changed" not in src
+
+
+def test_person_ids_come_from_unique_id_not_entity_id():
+    """The blocklist switch's entity_id is built from the DISPLAY name.
+
+    person_id "michael" with display name "Michael Arthur" gives
+    switch.michael_arthur_blocklist, so keying the user map on the entity_id
+    produced ids VoiceBM never reports and attribution silently never fired.
+    The unique_id is "{person_id}_blocklist" verbatim.
+    """
+    src = _component_source("config_flow.py")
+    assert "entity_registry" in src
+    assert "entry.unique_id" in src
+    assert "async_all(\"switch\")" not in src
+
+
+def test_options_flow_preserves_unseen_mappings():
+    """MQTT discovery can be empty right after a restart. Rebuilding the map
+    from only the people visible then wiped every existing mapping."""
+    src = _component_source("config_flow.py")
+    assert "mapping = dict(current_map)" in src

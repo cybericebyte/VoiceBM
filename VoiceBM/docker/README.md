@@ -167,7 +167,7 @@ supports:
 
 Set `ASR_LANGUAGES` to match — with Canary, e.g. `ASR_LANGUAGES=en,de,fr,es`.
 
-Two upstream settings are deliberately overridden in `docker-compose.yml`:
+Three upstream settings are deliberately overridden in `docker-compose.yml`:
 
 - **`STT_VAD_ENABLED=false`** — Home Assistant has already done its own
   endpointing before the audio reaches us, and VoiceBM needs the whole utterance
@@ -175,11 +175,13 @@ Two upstream settings are deliberately overridden in `docker-compose.yml`:
 - **`STT_ZEROCONF=""`** — otherwise the raw ASR advertises itself to Home
   Assistant, which would offer it as a pipeline option that silently skips
   identity resolution.
-
-`STT_QUANTIZATION` is not set in the base file: upstream validates it as a
-strict `Literal["int8","fp16"]`, so an empty value is a startup crash, and
-compose cannot conditionally omit a key. Unset means fp32. The GPU overlay sets
-`fp16`.
+- **`STT_QUANTIZATION=int8`** — Parakeet 0.6B at fp32 is ~2.2GB resident, which
+  was ~88% of the whole stack's memory; int8 costs a negligible amount of
+  accuracy on English commands. Upstream validates the value as a strict
+  `Literal["int8","fp16"]`, so an empty value is a startup crash and compose
+  cannot conditionally omit the key — hence a real default rather than none.
+  Override with `ASR_QUANTIZATION`; the GPU overlay defaults to `fp16` and
+  reads its own `ASR_QUANTIZATION_GPU`, so the two do not fight.
 
 > The upstream image is built on a CUDA base and is **~11GB pulled**. That is
 > unavoidable without rebuilding it yourself; it is unrelated to VoiceBM's own

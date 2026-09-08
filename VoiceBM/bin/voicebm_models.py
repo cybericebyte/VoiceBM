@@ -33,6 +33,7 @@ config.json -> models:
 See MODEL_NOTES at the bottom for which speaker model to pick.
 """
 
+import json
 import os
 import threading
 import wave
@@ -163,6 +164,66 @@ def embed_samples(samples, sample_rate=16000):
     if norm == 0.0 or not np.isfinite(norm):
         return None
     return vec / norm
+
+
+# ── embedding recipe ────────────────────────────────────────────────────────
+# A gallery embedding and a live probe MUST be produced the same way. The
+# dimension check in the analyzer catches a change of speaker MODEL, because
+# that changes the vector length -- but a change of PREPROCESSING (level
+# normalization, its target level) keeps the dimensions identical and degrades
+# matching silently, which is far harder to notice and diagnose.
+#
+# So the recipe that produced a gallery is written next to it, and the analyzer
+# compares it against the live one on load. Cheap, and it turns a mystery
+# ("recognition got worse after the upgrade") into a printed instruction.
+
+RECIPE_FILE = ".embedding_recipe.json"
+
+
+def embedding_recipe():
+    """How embed_samples() is currently preparing audio."""
+    cfg = get_models_config()
+    return {
+        "speaker_model": os.path.basename(str(cfg.get("speaker_model") or "")),
+        "normalize_audio": bool(cfg.get("normalize_audio", True)),
+        "target_dbfs": float(cfg.get("target_dbfs", -30.0)),
+    }
+
+
+def stamp_embedding_recipe(gallery_dir):
+    """Record the current recipe alongside a gallery. Best effort.
+
+    Called by everything that writes an embedding into the gallery. Failing to
+    stamp must never fail an enrollment, so every error is swallowed -- an
+    unstamped gallery is merely unverifiable, which is where every install
+    predating this function starts anyway.
+    """
+    try:
+        path = os.path.join(str(gallery_dir), RECIPE_FILE)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(embedding_recipe(), f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def check_embedding_recipe(gallery_dir):
+    """(status, stored, current) for a gallery.
+
+    status is "ok", "mismatch", or "unstamped" -- the last meaning the gallery
+    was built before recipes were recorded, so nothing can be concluded either
+    way.
+    """
+    current = embedding_recipe()
+    try:
+        with open(os.path.join(str(gallery_dir), RECIPE_FILE), "r") as f:
+            stored = json.load(f)
+    except Exception:
+        return "unstamped", None, current
+    if all(stored.get(k) == v for k, v in current.items()):
+        return "ok", stored, current
+    return "mismatch", stored, current
 
 
 def load_wav_f32(path):

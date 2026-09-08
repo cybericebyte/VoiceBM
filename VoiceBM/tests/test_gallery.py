@@ -530,11 +530,32 @@ def test_low_confidence_never_greets():
     assert d["should_greet"] is False, "must not greet on a shaky match"
 
 
-def test_unknown_speaker_publishes_nothing():
+def test_unknown_speaker_publishes_an_explicit_non_identity():
+    """Silence here would leave the PREVIOUS speaker's name standing.
+
+    The topic is retained and the HA wrapper attributes a voice request to
+    whoever it names, so an unidentified speaker must actively say "nobody" --
+    otherwise a guest talking seconds after a household member runs with that
+    member's permissions.
+    """
     svc = _svc()
     c = _RecordingClient()
     svc.publish_speaker_session(c, None, None, 0.4)
-    assert "voicebm/speaker_session" not in c.sent
+    payload = json.loads(c.sent["voicebm/speaker_session"])
+    assert payload["person_id"] is None
+    assert payload["should_greet"] is False
+
+
+def test_unknown_speaker_does_not_disturb_the_greeting_timer():
+    """An unrecognised utterance is not evidence about anyone in particular."""
+    svc = _svc()
+    svc._last_seen.clear()
+    _write_config({})
+    c = _RecordingClient()
+    _session(svc, c, "alice", "Alice")
+    svc.publish_speaker_session(c, None, None, 0.4)
+    d = _session(svc, c, "alice", "Alice")
+    assert d["should_greet"] is False, "alice was already greeted"
 
 
 def test_each_person_tracked_separately():
