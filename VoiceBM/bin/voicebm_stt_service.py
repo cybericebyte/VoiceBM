@@ -172,6 +172,17 @@ CURRENT_LEAD_TRIM_MS = get_current_lead_trim_ms()
 # 0 or missing = unlimited (no pruning).
 DEFAULT_GALLERY_MAX = 0
 ENROLL_DIR = str(BASE_DIR / "enroll")
+
+# Where the pending WAV is advertised. audio_server.py serves it, but WHO can
+# reach that depends on the deployment: docker compose binds it to 127.0.0.1 on
+# the host, a host install has it on the LAN, and a Home Assistant add-on
+# publishes no port for it at all. So the base is configurable, and the
+# dashboard additionally serves its own copy over whatever path it was loaded
+# from (see voicebm_dashboard.api_audio) for the case where this URL is not
+# reachable from a browser.
+AUDIO_BASE_URL = os.environ.get(
+    "VOICEBM_AUDIO_BASE_URL", "http://127.0.0.1:9090"
+).rstrip("/")
 THRESHOLD_FILE = str(BASE_DIR / "out" / "thresholds.json")
 
 # THRESHOLD SPLIT:
@@ -419,7 +430,7 @@ def _add_to_pending_buffer_locked(audio_path, embedding, request_id):
             "request_id": request_id,
             "timestamp": time.time(),
             "ts_iso": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
-            "audio_url": f"http://127.0.0.1:9090/pending/{pending_id}.wav",
+            "audio_url": f"{AUDIO_BASE_URL}/pending/{pending_id}.wav",
             "source": "active_node",
         }
         

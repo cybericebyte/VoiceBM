@@ -1,0 +1,27 @@
+configuration:
+  model:
+    name: Model
+    description: >-
+      nemo-parakeet-tdt-0.6b-v3 is English-only and has the best accuracy for
+      its size. nemo-canary-1b-v2 covers 25 EU languages but is larger and
+      slower.
+  languages:
+    name: Languages
+    description: >-
+      Comma-separated. Must be supported by the model, and should match the
+      VoiceBM add-on's own languages option.
+  default_language:
+    name: Default language
+    description: Used when Home Assistant does not specify one.
+  quantization:
+    name: Quantization
+    description: >-
+      int8 (about 0.5GB) is the right default on a CPU. fp16 (about 1.2GB) only
+      pays off on a GPU, which an add-on cannot use.
+  log_level:
+    name: Log level
+    description: DEBUG shows what the ASR does per request.
+network:
+  10300/tcp: >-
+    Raw speech-to-text WITHOUT identity. Only the VoiceBM add-on should use it -
+    do not point your voice pipeline here.

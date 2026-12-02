@@ -40,3 +40,10 @@ Dockerfile  text eol=lf
 *.flac      binary
 *.png       binary
 *.jpg       binary
+
+# Home Assistant add-on: the s6-overlay service tree is extensionless files
+# (run, finish, type, up) that s6 executes or parses on Linux. `* text=auto`
+# above already normalises them, but say it outright — a CRLF `run` fails with
+# "bad interpreter" and a CRLF `type` file makes s6 reject the service outright.
+addon-*/rootfs/etc/s6-overlay/s6-rc.d/** text eol=lf
+addon-*/rootfs/** text eol=lf

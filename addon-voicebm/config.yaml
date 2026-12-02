@@ -1,0 +1,126 @@
+# =============================================================================
+# VoiceBM — Home Assistant add-on
+#
+# One container, several processes. The compose stack runs each VoiceBM role in
+# its own container; an add-on gets exactly one, so the roles run under the
+# s6-overlay supervisor that the Home Assistant base image already provides.
+# Each role keeps its own restart policy and its own log stream, which is the
+# same split the systemd units and the compose services use.
+#
+# The ASR is NOT in here. It is a separate, unmodified upstream image (see the
+# VoiceBM ASR add-on next door), and VoiceBM sits in front of it as a Wyoming
+# proxy rather than patching its internals.
+# =============================================================================
+name: VoiceBM
+version: "2.1.1"
+slug: voicebm
+description: >-
+  Local voice biometrics for Home Assistant. Resolves who is speaking during
+  speech-to-text and publishes identity over MQTT.
+url: https://github.com/mikey0000/VoiceBM
+
+# sherpa-onnx ships manylinux wheels for x86_64 and aarch64 only, and it is not
+# an optional dependency — it is the speaker embedder. armv7/i386 cannot run
+# this add-on at all, so they are not listed rather than failing at build time.
+arch:
+  - amd64
+  - aarch64
+
+# s6-overlay v3 comes from the base image, so Supervisor must not add its own
+# init layer.
+init: false
+
+boot: auto
+startup: services
+
+# Home Assistant's own broker. `want` rather than `need`: the MQTT options below
+# can point at an external broker instead, in which case the Mosquitto add-on
+# does not have to be installed.
+services:
+  - mqtt:want
+
+# Needed for the Supervisor services API (MQTT credential discovery).
+hassio_api: true
+
+# ── ports ────────────────────────────────────────────────────────────────────
+# 10300 is the one that matters: it is the Wyoming endpoint the Home Assistant
+# voice pipeline points at. The ASR itself is deliberately never exposed here —
+# reaching it directly would bypass identity resolution entirely.
+#
+# The rest default to null (not published). Turn one on in the add-on's Network
+# panel if you want it.
+ports:
+  10300/tcp: 10300
+  8005/tcp: null
+  9090/tcp: null
+  10400/tcp: null
+ports_description:
+  10300/tcp: >-
+    Wyoming speech-to-text with identity. Point Settings -> Voice assistants at
+    this. Leave it published.
+  8005/tcp: >-
+    OpenAI-compatible transcription endpoint (the STT bridge). Only needed if
+    something outside Home Assistant posts audio to VoiceBM.
+  9090/tcp: >-
+    Recording playback (WAV over HTTP). The dashboard does not need this — it
+    serves recordings itself through Ingress. Publish it only if you want a
+    Home Assistant card to play the pending clip from the audio_url sensor, and
+    set audio_base_url to match.
+  10400/tcp: >-
+    On-demand microphone feed. Only needed for docker/windows-mic-feed.ps1 or
+    another raw-audio sender.
+
+# The dashboard is served through Ingress, so it needs no published port and no
+# separate authentication.
+ingress: true
+ingress_port: 5000
+panel_icon: mdi:account-voice
+panel_title: VoiceBM
+panel_admin: true
+
+# No `map:` on purpose. Enrolment recordings, the gallery, config.json and the
+# ONNX models all live under the add-on's own /data, which Supervisor backs up
+# and preserves across updates, so nothing from the host filesystem — no share,
+# no config directory, no media — needs to be exposed to this add-on at all.
+
+options:
+  asr_host: 172.30.32.1
+  asr_port: 10301
+  languages: en
+  speaker_model: wespeaker_en_voxceleb_resnet34_LM.onnx
+  speaker_threads: 4
+  biopsy_seconds: 2.0
+  enable_bridge: false
+  enable_mic_feed: false
+  audio_base_url: ""
+  log_level: INFO
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_user: ""
+  mqtt_password: ""
+
+schema:
+  asr_host: str
+  asr_port: port
+  languages: str
+  # Changing the speaker model invalidates the enrollment gallery — the
+  # embedding spaces are unrelated and usually differently sized. VoiceBM
+  # detects the dimension change and refuses to match rather than inventing
+  # identities, so a forgotten re-enrol fails loudly instead of quietly.
+  speaker_model: >-
+    list(wespeaker_en_voxceleb_resnet34_LM.onnx|wespeaker_en_voxceleb_resnet293_LM.onnx|wespeaker_en_voxceleb_CAM++_LM.onnx|3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx|nemo_en_titanet_small.onnx)
+  speaker_threads: int(1,32)
+  biopsy_seconds: float(0.5,10.0)
+  enable_bridge: bool
+  enable_mic_feed: bool
+  # Only affects the URL published in the pending audio_url sensor. The
+  # dashboard serves recordings from its own Ingress path regardless, so this
+  # is needed only for a Home Assistant card that plays the clip directly.
+  audio_base_url: str?
+  log_level: list(DEBUG|INFO|WARNING|ERROR)
+  mqtt_host: str?
+  mqtt_port: port
+  mqtt_user: str?
+  mqtt_password: password?
+
+backup: hot

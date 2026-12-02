@@ -7,7 +7,7 @@ Provides web interface for VoiceBM control, enrollment, clustering, and blocklis
 File-based shared state for multi-platform support (Home Assistant, Open WebUI, local LLM).
 """
 
-from flask import Flask, render_template_string, jsonify, request, send_file
+from flask import Flask, abort, render_template_string, jsonify, request, send_file
 from flask_cors import CORS
 from pathlib import Path
 import json
@@ -39,7 +39,7 @@ VOICEBM_BASE = str(BASE_DIR)
 META_DIR = f"{VOICEBM_BASE}/meta"
 ENROLL_DIR = f"{VOICEBM_BASE}/enroll"
 PENDING_RECORDINGS = f"{VOICEBM_BASE}/pending_active/recordings"
-AUDIO_SERVER_BASE = "http://127.0.0.1:9090"
+RECORDINGS_DIR = f"{VOICEBM_BASE}/recordings"
 
 # MQTT — retained state publishes so HA reflects dashboard-side switch changes.
 _MQTT = get_mqtt_config()
@@ -106,6 +106,7 @@ HTML_TEMPLATE = '''
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VoiceBM Control Dashboard</title>
+    <!--VOICEBM_BASE_PATH-->
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
     <style>
@@ -659,8 +660,20 @@ HTML_TEMPLATE = '''
         }
 
         function playAudio(url) {
-            const audio = new Audio(url);
-            audio.play();
+            // The published URL points at the WAV server's own port, which the
+            // browser may not be able to reach (under Ingress this page comes
+            // from Home Assistant's origin, and the add-on publishes no port
+            // for it). Keep the path, serve it from here.
+            var path;
+            try {
+                path = new URL(url, window.location.href).pathname;
+            } catch (e) {
+                path = url;
+            }
+            const audio = new Audio(window.vbPath('/audio' + path));
+            audio.play().catch(function (err) {
+                console.error('Playback failed for', path, err);
+            });
         }
 
         async function enrollPending(pendingId) {
@@ -1031,10 +1044,110 @@ def get_person_overrides() -> dict:
 
 # === API Routes ===
 
+# Served behind Home Assistant Ingress, the page lives at
+# /api/hassio_ingress/<token>/ rather than at /. Every fetch in the template is
+# root-relative ("/api/state/active"), which the browser would resolve against
+# the Home Assistant root and never reach this app. Ingress sends the prefix in
+# X-Ingress-Path, so the page is handed that prefix and wraps window.fetch once
+# to apply it.
+#
+# Wrapping fetch rather than rewriting seventeen call sites is the point: the
+# template keeps working unchanged when served directly on :5000, where the
+# header is absent and the shim is a no-op.
+INGRESS_SHIM = """
+<script>
+(function () {
+    var base = window.VOICEBM_BASE_PATH || '';
+    if (!base) {
+        // Served directly on :5000 — no prefix to apply, but vbPath still has
+        // to exist for the callers below.
+        window.vbPath = function (path) { return path; };
+        return;
+    }
+    // Exposed for the callers fetch cannot cover: new Audio(), <img src>,
+    // anything handed a URL rather than going through fetch.
+    window.vbPath = function (path) {
+        if (typeof path !== 'string' || path.charAt(0) !== '/') { return path; }
+        return path.indexOf(base) === 0 ? path : base + path;
+    };
+
+    var original = window.fetch.bind(window);
+    window.fetch = function (resource, init) {
+        if (typeof resource === 'string'
+                && resource.charAt(0) === '/'
+                && resource.indexOf(base) !== 0) {
+            resource = base + resource;
+        }
+        return original(resource, init);
+    };
+})();
+</script>
+"""
+
+
+def _resolve_audio_path(relpath):
+    """Map an audio_server-style path to a file, or None if it is not one.
+
+    Mirrors audio_server.translate_path so a URL published for :9090 works
+    unchanged here: /pending/<f> is the pending buffer, /recordings/<rest> and
+    /<room>/<f> are under recordings/.
+    """
+    parts = [p for p in relpath.split('/') if p not in ('', '.')]
+    if not parts:
+        return None
+
+    if parts[0] == 'pending':
+        base, rest = Path(PENDING_RECORDINGS), parts[1:]
+    elif parts[0] == 'recordings':
+        base, rest = Path(RECORDINGS_DIR), parts[1:]
+    else:
+        # /living/<file> and any other room, as the WAV server routes it.
+        base, rest = Path(RECORDINGS_DIR), parts
+
+    if not rest:
+        return None
+
+    # Resolve first, then require the result to still be inside the root. A
+    # crafted path must not turn a WAV player into a reader for the rest of the
+    # container -- the gallery and config.json live one directory up.
+    try:
+        root = base.resolve(strict=True)
+        target = (base / Path(*rest)).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+    if root not in target.parents or target.suffix.lower() != '.wav':
+        return None
+    return target
+
+
+@app.route('/audio/<path:relpath>')
+def api_audio(relpath):
+    """Serve a recording from the dashboard's own origin.
+
+    audio_server.py already serves these on :9090, but a browser cannot always
+    reach that port: under Ingress this page is loaded from Home Assistant's
+    origin on another machine, and the add-on publishes no port for the WAV
+    server. The dashboard has the same filesystem, so it can hand the file over
+    on the path the page was already loaded from.
+    """
+    target = _resolve_audio_path(relpath)
+    if target is None:
+        abort(404)
+    return send_file(str(target), mimetype='audio/wav', conditional=True)
+
+
 @app.route('/')
 def index():
     """Main dashboard page"""
-    return render_template_string(HTML_TEMPLATE)
+    base_path = request.headers.get('X-Ingress-Path', '')
+    head = (
+        '<script>window.VOICEBM_BASE_PATH = %s;</script>%s'
+        % (json.dumps(base_path), INGRESS_SHIM)
+    )
+    return render_template_string(
+        HTML_TEMPLATE.replace('<!--VOICEBM_BASE_PATH-->', head)
+    )
 
 
 @app.route('/api/state/settings')
@@ -1383,10 +1496,21 @@ if __name__ == '__main__':
     print("VoiceBM Dashboard - LLM Voice Biometrics")
     print("by David M. Dryver Sr.")
     print("=" * 60)
-    print(f"Dashboard URL: http://127.0.0.1:5000")
+    # Env-driven so the Home Assistant add-on can serve this on the port its
+    # Ingress configuration expects without editing the file.
+    host = os.environ.get('VOICEBM_DASHBOARD_HOST', '0.0.0.0')
+    port = int(os.environ.get('VOICEBM_DASHBOARD_PORT', '5000'))
+
+    # Debug OFF unless asked for. The reloader forks a second process, which
+    # would mean two MQTT clients publishing retained state, and the debugger
+    # exposes an interactive console on a page that Ingress serves without a
+    # further login.
+    debug = os.environ.get('VOICEBM_DASHBOARD_DEBUG', '0') == '1'
+
+    print(f"Dashboard URL: http://127.0.0.1:{port}")
     print(f"Settings file: {SETTINGS_FILE}")
     print(f"Active state: {ACTIVE_STATE_FILE}")
     print(f"Pending: {PENDING_FILE}")
     print("=" * 60)
-    
-    app.run(host='0.0.0.0', port=5000, debug=True)
+
+    app.run(host=host, port=port, debug=debug)

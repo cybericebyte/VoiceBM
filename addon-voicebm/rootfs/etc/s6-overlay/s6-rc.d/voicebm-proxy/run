@@ -1,0 +1,4 @@
+#!/command/with-contenv bashio
+bashio::log.info "Starting the Wyoming proxy on :10300 (identity + gate)"
+/etc/voicebm/wait-for-broker.sh
+exec python /app/bin/voicebm_wyoming_proxy.py

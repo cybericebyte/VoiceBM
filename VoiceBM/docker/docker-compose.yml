@@ -168,6 +168,12 @@ services:
     environment:
       <<: *voicebm-env
       VOICEBM_MIC_PORT: "${MIC_PORT:-10400}"
+      # Where the pending WAV is advertised (the audio_url sensor and the
+      # dashboard's pending list). The default matches the audio service's
+      # 127.0.0.1 port binding above, which is what a browser ON THIS HOST can
+      # reach; point it at a LAN address if Home Assistant runs elsewhere and
+      # you want the clip playable from a card.
+      VOICEBM_AUDIO_BASE_URL: ${VOICEBM_AUDIO_BASE_URL:-http://127.0.0.1:9090}
     ports:
       - "${MIC_BIND:-0.0.0.0}:10400:10400"
 

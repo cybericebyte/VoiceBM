@@ -1,0 +1,4 @@
+#!/command/with-contenv bashio
+bashio::log.info "Starting the analyzer (embedding, gallery, enrolment commands)"
+/etc/voicebm/wait-for-broker.sh
+exec python /app/bin/voicebm_stt_service.py

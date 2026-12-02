@@ -1,0 +1,6 @@
+# BUILD_FROM is passed by Supervisor and deliberately unused: the Dockerfile
+# starts from the upstream ASR image rather than a Home Assistant base image,
+# because the point of this add-on is to run that image unmodified. Supervisor
+# still requires an entry per supported architecture.
+build_from:
+  amd64: ghcr.io/home-assistant/amd64-base:3.19

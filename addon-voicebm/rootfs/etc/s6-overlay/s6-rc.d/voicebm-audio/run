@@ -1,0 +1,3 @@
+#!/command/with-contenv bashio
+bashio::log.info "Starting the WAV server on :9090 (unpublished by default; the dashboard serves recordings itself)"
+exec python /app/bin/audio_server.py

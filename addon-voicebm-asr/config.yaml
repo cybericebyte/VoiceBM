@@ -1,0 +1,80 @@
+# =============================================================================
+# VoiceBM ASR — Home Assistant add-on
+#
+# lmoe/wyoming-onnx-stt, running COMPLETELY UNMODIFIED. Nothing is copied into
+# it and it is never rebuilt: the image is used as published, and this add-on
+# only translates the options panel into the STT_* environment variables it
+# already reads. That is deliberate — VoiceBM sits in FRONT of this as a
+# Wyoming proxy rather than patching its internals, so the ASR can be upgraded
+# or swapped for any other Wyoming service freely.
+#
+# ── the port, and why it is 10301 ────────────────────────────────────────────
+# This publishes on host port 10301, not 10300. 10300 belongs to the VoiceBM
+# add-on's proxy, which is what Home Assistant must point at — one of the two
+# has to move, and moving the raw ASR is the safe choice: a pipeline pointed at
+# a wrong-but-working ASR silently skips identity resolution entirely.
+#
+# It is published (rather than kept internal) only so the VoiceBM add-on can
+# reach it. Add-ons cannot resolve each other by name — Supervisor prefixes an
+# add-on's hostname with a per-repository hash — but the host is always at
+# 172.30.32.1 on the Supervisor network, which is the VoiceBM add-on's default
+# asr_host. If you would rather not have the raw ASR on your LAN, close 10301
+# in your firewall; the add-on-to-add-on path does not go through it.
+# =============================================================================
+name: VoiceBM ASR (Wyoming ONNX)
+version: "1.0.0"
+slug: voicebm_asr
+description: >-
+  Parakeet/Canary speech-to-text for VoiceBM. Upstream wyoming-onnx-stt, run
+  unmodified, behind the VoiceBM identity proxy.
+url: https://github.com/mikey0000/VoiceBM
+
+# The upstream image is published for linux/amd64 only, so there is no aarch64
+# variant to list. On a Pi, run a different Wyoming ASR and point the VoiceBM
+# add-on's asr_host/asr_port at it instead.
+arch:
+  - amd64
+
+# A plain image with no s6-overlay: let Supervisor add Docker's init so the
+# Python process gets signals and reaps nothing it should not.
+init: true
+boot: auto
+startup: services
+
+ports:
+  10300/tcp: 10301
+ports_description:
+  10300/tcp: >-
+    Raw speech-to-text, WITHOUT identity. Only the VoiceBM add-on should use
+    this. Do not point your Home Assistant voice pipeline here — it would
+    bypass speaker identification.
+
+# Models are large (a gigabyte or more) and are downloaded on first start.
+# /data is persistent and Supervisor-managed, which is where the upstream image
+# already puts its cache (STT_DATA_DIR=/data, HF_HOME=/data/cache).
+options:
+  model: nemo-parakeet-tdt-0.6b-v3
+  languages: en
+  default_language: en
+  quantization: int8
+  log_level: INFO
+
+schema:
+  model: >-
+    list(nemo-parakeet-tdt-0.6b-v3|nemo-parakeet-tdt-0.6b-v2|nemo-canary-1b-v2)
+  languages: str
+  default_language: str
+  # No GPU option: a Home Assistant add-on cannot be given the NVIDIA container
+  # runtime, so this always runs on the CPU. If you need GPU inference, run the
+  # compose stack in docker/ instead and point the VoiceBM add-on's
+  # asr_host/asr_port at it.
+  # EXACTLY int8 or fp16 — upstream validates this strictly and an empty value
+  # is a startup crash. int8 (~0.5GB) is right on CPU; fp16 (~1.2GB) is right on
+  # a GPU with VRAM to spare.
+  quantization: list(int8|fp16)
+  log_level: list(DEBUG|INFO|WARNING|ERROR)
+
+# Model weights, not state: excluded from backups so a snapshot does not carry
+# a gigabyte of files that a fresh start would re-download anyway.
+backup_exclude:
+  - "**"

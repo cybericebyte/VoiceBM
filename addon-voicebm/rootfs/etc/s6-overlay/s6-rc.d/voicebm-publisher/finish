@@ -1,0 +1,11 @@
+#!/command/with-contenv bashio
+# s6 restarts a longrun the instant it dies. A role that crashes during startup
+# would otherwise respawn as fast as Python can boot, burying every other
+# service's output; the pause makes the failure readable in the add-on log.
+#
+# $1 is the exit code, or 256 when the service was signalled — which is what a
+# normal add-on stop looks like, so that case must not pause the shutdown.
+if [[ "${1}" -ne 0 ]] && [[ "${1}" -ne 256 ]]; then
+    bashio::log.warning "voicebm-publisher exited with code ${1} — pausing before restart"
+    sleep 5
+fi

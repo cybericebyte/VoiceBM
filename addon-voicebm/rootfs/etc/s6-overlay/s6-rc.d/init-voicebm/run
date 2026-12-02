@@ -1,0 +1,5 @@
+#!/command/with-contenv bashio
+# Resolve options -> environment, seed /data, fetch models. Every VoiceBM
+# service depends on this, so nothing starts before the broker credentials and
+# the model files are in place.
+exec /etc/voicebm/init.sh

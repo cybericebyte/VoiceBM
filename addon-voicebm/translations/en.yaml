@@ -1,0 +1,72 @@
+configuration:
+  asr_host:
+    name: Speech-to-text host
+    description: >-
+      Where the real ASR lives. The default is the Home Assistant host as seen
+      from inside an add-on, which is where the VoiceBM ASR add-on publishes.
+  asr_port:
+    name: Speech-to-text port
+    description: >-
+      10301 for the VoiceBM ASR add-on. 10300 for most other Wyoming ASRs
+      running elsewhere on your network.
+  languages:
+    name: Languages
+    description: >-
+      Comma-separated languages the proxy reports to Home Assistant. Must
+      include the language your ASR is configured for.
+  speaker_model:
+    name: Speaker model
+    description: >-
+      The voice embedder. CHANGING THIS INVALIDATES YOUR ENROLMENT GALLERY -
+      everyone has to be re-enrolled, and VoiceBM refuses to match until they
+      are.
+  speaker_threads:
+    name: Embedding threads
+    description: >-
+      CPU threads used per utterance. 4 is comfortable on a desktop CPU; lower
+      it on a small machine.
+  biopsy_seconds:
+    name: Biopsy length
+    description: >-
+      Seconds of audio embedded per utterance. Longer is marginally more
+      accurate and marginally slower.
+  enable_bridge:
+    name: OpenAI-compatible endpoint
+    description: >-
+      Serves /v1/audio/transcriptions on port 8005 for callers outside Home
+      Assistant. Publish the port in the Network panel as well.
+  enable_mic_feed:
+    name: Raw microphone feed
+    description: >-
+      Accepts raw audio on port 10400, for windows-mic-feed.ps1 and similar.
+      Publish the port in the Network panel as well.
+  audio_base_url:
+    name: Recording URL base
+    description: >-
+      Leave blank. Only needed if you publish port 9090 and want a Home
+      Assistant card to play the pending clip from the audio_url sensor - then
+      set it to http://<your-ha-host>:9090.
+  log_level:
+    name: Log level
+    description: >-
+      DEBUG prints per-utterance match scores, which is what you want when
+      somebody is being mismatched.
+  mqtt_host:
+    name: MQTT host
+    description: >-
+      Leave blank to use the Home Assistant broker. Set it only to point at an
+      external one.
+  mqtt_port:
+    name: MQTT port
+    description: Ignored unless an MQTT host is set.
+  mqtt_user:
+    name: MQTT username
+    description: Ignored unless an MQTT host is set.
+  mqtt_password:
+    name: MQTT password
+    description: Ignored unless an MQTT host is set.
+network:
+  10300/tcp: Wyoming speech-to-text with identity - point your pipeline here
+  8005/tcp: OpenAI-compatible transcription endpoint
+  9090/tcp: Recording playback - not needed for the dashboard
+  10400/tcp: Raw microphone feed

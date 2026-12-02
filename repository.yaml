@@ -1,0 +1,14 @@
+# Home Assistant add-on repository descriptor.
+#
+# Add this repository in Home Assistant:
+#   Settings -> Add-ons -> Add-on store -> ... -> Repositories
+#   https://github.com/mikey0000/VoiceBM
+#
+# Supervisor scans every top-level directory for a config.yaml, so the two
+# add-ons live in addon-voicebm/ and addon-voicebm-asr/. The directory names are
+# irrelevant to Home Assistant — the `slug` inside each config.yaml is the
+# identity — and they are deliberately not "voicebm", which would collide with
+# the existing VoiceBM/ source directory on case-insensitive filesystems.
+name: VoiceBM
+url: https://github.com/mikey0000/VoiceBM
+maintainer: mikey0000 <https://github.com/mikey0000>

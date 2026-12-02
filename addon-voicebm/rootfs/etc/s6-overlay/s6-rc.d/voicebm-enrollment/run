@@ -1,0 +1,4 @@
+#!/command/with-contenv bashio
+bashio::log.info "Starting the enrolment watcher"
+/etc/voicebm/wait-for-broker.sh
+exec python /app/bin/enrollment_watcher.py

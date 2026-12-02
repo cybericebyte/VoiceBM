@@ -660,3 +660,53 @@ def test_normalize_volume_clamps_to_valid_range():
     out = m.normalize_volume(loud, target_dbfs=0.0)
     assert out.max() <= 1.0 and out.min() >= -1.0
     assert out.dtype == np.float32
+
+# ── dashboard recording playback ────────────────────────────────────────────
+# The dashboard serves recordings from its own origin because a browser cannot
+# always reach the WAV server's port: under Home Assistant Ingress the page is
+# loaded from Home Assistant's origin, and the add-on publishes no port for it.
+# That makes the dashboard a file server, so the path resolution is worth
+# pinning -- the gallery, config.json and the enrolment recordings all live
+# within a couple of directories of what it is allowed to hand out.
+
+def _dash(tmp_path):
+    dash = pytest.importorskip(
+        "voicebm_dashboard", reason="flask not installed"
+    )
+    dash.PENDING_RECORDINGS = str(tmp_path / "pending_active" / "recordings")
+    dash.RECORDINGS_DIR = str(tmp_path / "recordings")
+    for d in (dash.PENDING_RECORDINGS, dash.RECORDINGS_DIR):
+        Path(d).mkdir(parents=True, exist_ok=True)
+    return dash
+
+
+def test_audio_path_resolves_the_published_url_shapes(tmp_path):
+    dash = _dash(tmp_path)
+    pending = Path(dash.PENDING_RECORDINGS) / "active_1.wav"
+    pending.write_bytes(b"RIFF")
+    room = Path(dash.RECORDINGS_DIR) / "living" / "living_1.wav"
+    room.parent.mkdir(parents=True, exist_ok=True)
+    room.write_bytes(b"RIFF")
+
+    # The three shapes audio_server.py serves, as they appear in audio_url.
+    assert dash._resolve_audio_path("pending/active_1.wav") == pending.resolve()
+    assert dash._resolve_audio_path("living/living_1.wav") == room.resolve()
+    assert dash._resolve_audio_path("recordings/living/living_1.wav") == room.resolve()
+
+
+def test_audio_path_refuses_to_escape_or_serve_non_wav(tmp_path):
+    dash = _dash(tmp_path)
+    secret = tmp_path / "config.json"
+    secret.write_text("{}")
+    (Path(dash.RECORDINGS_DIR) / "notes.txt").write_text("hi")
+
+    for bad in (
+        "pending/../../config.json",
+        "../config.json",
+        "recordings/../../config.json",
+        "notes.txt",              # exists, but is not a recording
+        "pending/missing.wav",
+        "",
+        "pending",
+    ):
+        assert dash._resolve_audio_path(bad) is None, bad

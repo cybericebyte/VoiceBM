@@ -68,6 +68,11 @@ Everything is optional. The two editions track their own release path
 
 ## Requirements
 
+> **Installing the Home Assistant add-on?** The list below is for the Docker and
+> systemd installs. The add-ons bundle Python, the dependencies, FFmpeg and the
+> models; all you need is the Mosquitto broker add-on — see
+> [Home Assistant add-on](#home-assistant-add-on).
+
 **Compute baseline is CPU — no GPU or CUDA required.** VoiceBM is an orchestrator: it coordinates swappable components, none of which it depends on. Identity, VAD, and the passive path all run on ONNX Runtime (sherpa-onnx); the active path uses the ONNX ASR container. GPU acceleration is optional and opt-in.
 
 - Linux host with systemd (ARM64 or x86_64) — **or** Docker, see below
@@ -103,7 +108,80 @@ The GPU is optional. If you have one, the component worth putting on it is **ASR
 
 ## Installation
 
-### Docker (recommended)
+Three ways in, in order of how little you have to know:
+
+| | Best for | What you get |
+|---|---|---|
+| **Home Assistant add-on** | Home Assistant OS / Supervised | Two add-ons, options in the UI, dashboard in the sidebar |
+| **Docker Compose** | Anything running Docker | The full stack, including GPU ASR and passive nodes |
+| **systemd** | A dedicated Linux host | One process per role, no containers |
+
+### Home Assistant add-on
+
+If Home Assistant is your Home Assistant OS or Supervised install, add this
+repository to the add-on store and install VoiceBM from there.
+
+**Before you start:** install the **Mosquitto broker** add-on and set up the
+**MQTT** integration. VoiceBM publishes identity over MQTT and refuses to start
+without a broker. (To use an external broker instead, fill in the VoiceBM
+add-on's `mqtt_*` options.)
+
+| Add-on | Architectures | Notes |
+|---|---|---|
+| **VoiceBM** | amd64, aarch64 | Identity proxy, enrollment, dashboard |
+| **VoiceBM ASR (Wyoming ONNX)** | amd64 only | Optional — any Wyoming ASR can sit behind VoiceBM |
+
+1. **Settings → Add-ons → Add-on store → ⋮ → Repositories**, and add:
+   `https://github.com/mikey0000/VoiceBM`
+2. Install **VoiceBM ASR (Wyoming ONNX)** and start it. First start downloads
+   the ASR model (a gigabyte or more), which takes several minutes. On ARM, or
+   if you already run a Wyoming ASR, skip this and set the VoiceBM add-on's
+   `asr_host` / `asr_port` to that service instead.
+3. Install **VoiceBM** and start it. It takes the broker credentials from Home
+   Assistant on its own, and the two add-ons' defaults already point at each
+   other. First start downloads the speaker model (~27MB).
+4. **Settings → Devices & services → Add integration → Wyoming Protocol**, with
+   your Home Assistant host's address and port **10300**. Neither add-on
+   advertises itself, so this is added by hand.
+5. **Settings → Voice assistants** → your pipeline → **Speech-to-text** → the
+   Wyoming service you just added. Port 10300 is VoiceBM's proxy — *not* the ASR
+   add-on on 10301, which works but silently skips identity resolution.
+6. Open **VoiceBM** in the sidebar and enroll your household — or say something
+   and accept the pending speaker it offers.
+
+The dashboard appears in the sidebar (served through Ingress, so no extra port
+and no second login), and the **Voice Biometrics** device appears over MQTT
+discovery.
+
+Everything else is set in the add-on's **Configuration** tab rather than in
+`.env` or `config.json` — speaker model, ASR address, languages, log level.
+Optional features are off until you enable them *and* publish their port in the
+add-on's **Network** panel:
+
+| Feature | Option | Port |
+|---|---|---|
+| [STT Bridge](#stt-bridge) (OpenAI-compatible endpoint) | `enable_bridge` | 8005 |
+| Raw microphone feed | `enable_mic_feed` | 10400 |
+| Pending-clip playback from a Home Assistant card | `audio_base_url` | 9090 |
+
+Enrollments, the gallery and `config.json` live in the add-on's `/data` and are
+included in Home Assistant backups; the ASR models are excluded and re-download.
+
+Two things the add-on cannot do: GPU inference (Home Assistant add-ons cannot be
+given the NVIDIA container runtime) and the ASR on ARM (upstream publishes
+`linux/amd64` only). Use Compose for either. Ambient, Emote and the passive
+RTSP nodes also stay Compose-only.
+
+Details in [addon-voicebm/DOCS.md](addon-voicebm/DOCS.md) and
+[addon-voicebm-asr/DOCS.md](addon-voicebm-asr/DOCS.md).
+
+The **integration** in `VoiceBM/custom_components/voicebm` is separate and still
+installed by hand — an add-on runs in its own container and cannot drop a custom
+component into your configuration directory. You only need it if you want Home
+Assistant to *act* as the person speaking rather than merely know who they are;
+see [VoiceBM/custom_components/README.md](VoiceBM/custom_components/README.md).
+
+### Docker
 
 ```bash
 cd docker
@@ -196,7 +274,9 @@ resolution, injection, the transcript gate), and returns the transcript. The
 result: any platform that can point its STT at an OpenAI endpoint gets
 identity-tagged transcripts from VoiceBM, with no Home Assistant in the path.
 
-It installs as `voicebm-stt-bridge.service` and listens on port **8005**.
+It installs as `voicebm-stt-bridge.service` and listens on port **8005**. In the
+Home Assistant add-on it is off by default: turn on `enable_bridge` and publish
+port 8005 in the add-on's Network panel.
 
 To connect a client (e.g. OpenWebUI), set its STT endpoint to:
 
@@ -232,6 +312,9 @@ It installs as `voicebm-dashboard.service`. Open:
 ```
 http://<voicebm-host>:5000
 ```
+
+With the Home Assistant add-on there is no port to open — the dashboard is the
+**VoiceBM** entry in the sidebar.
 
 The dashboard reads and writes the same `config.json` everything else uses, so a
 change made here shows up in Home Assistant and vice versa. (Pending Voices and
@@ -349,6 +432,10 @@ active — no restart required.
 ---
 
 ## Troubleshooting
+
+**Home Assistant add-on:** the add-on's **Log** tab replaces `journalctl`. The
+common cases — no entities, nobody identified, STT timing out — are covered in
+[addon-voicebm/DOCS.md](addon-voicebm/DOCS.md#troubleshooting).
 
 **Services not starting:**
 ```bash

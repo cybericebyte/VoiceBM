@@ -208,3 +208,6 @@ __marimo__/
 
 # Docker local config (contains MQTT_PASS)
 VoiceBM/docker/.env
+
+# Backups produced by scripts/voicebm-migrate.sh (voice recordings, embeddings, config)
+voicebm-backup*.tar.gz

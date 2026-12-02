@@ -1,0 +1,14 @@
+#!/command/with-contenv bashio
+# Optional: the OpenAI-compatible transcription endpoint. Off by default because
+# it is only useful to callers outside Home Assistant — the voice pipeline uses
+# the Wyoming proxy instead.
+if ! bashio::config.true 'enable_bridge'; then
+    bashio::log.info "STT bridge disabled — not starting"
+    # s6 restarts a longrun that exits, so an intentionally-disabled service has
+    # to stay parked rather than return. `sleep infinity` is a few kilobytes and
+    # keeps the supervision tree honest: the service is up, doing nothing.
+    exec sleep infinity
+fi
+
+bashio::log.info "Starting the STT bridge on :8005 (OpenAI-compatible)"
+exec python /app/bin/voicebm_stt_bridge.py

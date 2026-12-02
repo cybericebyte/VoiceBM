@@ -15,6 +15,58 @@ side as **Active 2.0**.
 
 ---
 
+## 2.2 — Home Assistant add-ons
+
+Additive release. Nothing about the existing Docker or systemd deployments
+changes; this adds a third way to install VoiceBM and one small change to the
+dashboard that both benefit from.
+
+- **Installable from Home Assistant (new).** The repository is now a Home
+  Assistant add-on repository. Adding it to the add-on store offers two add-ons:
+  **VoiceBM** (`addon-voicebm/`) and **VoiceBM ASR** (`addon-voicebm-asr/`,
+  upstream `wyoming-onnx-stt` with an options shim). MQTT credentials come from
+  the Home Assistant broker automatically, the options panel replaces `.env`,
+  and the dashboard is served through Ingress as a sidebar panel.
+
+  An add-on is one container, so the seven roles that are seven compose services
+  run as seven s6-overlay services instead — same split, same per-role restart
+  policy and log stream. Options are pushed in through the environment variables
+  `voicebm_config` already honours rather than by rewriting `config.json`, which
+  is a live file the dashboard and the Home Assistant entities write to; only the
+  first-run seed touches it.
+
+  Not covered by the add-ons: GPU inference (an add-on cannot be given the NVIDIA
+  container runtime), the ASR on ARM (upstream publishes `linux/amd64` only), and
+  Ambient, Emote and the passive RTSP nodes. All remain available in the compose
+  stack.
+
+- **Dashboard: works behind a path prefix.** Every `fetch` in the dashboard was
+  root-relative, which resolves against the *host* root when the page is served
+  under Ingress at `/api/hassio_ingress/<token>/` — so the UI loaded and no API
+  call reached it. The page now reads `X-Ingress-Path` and wraps `window.fetch`
+  once to apply the prefix. Served directly on `:5000` the header is absent and
+  the wrapper is a no-op, so nothing changes for existing installs.
+
+- **Dashboard: recording playback works away from the host.** The Play button
+  handed the browser the URL from the payload — `http://127.0.0.1:9090/...`,
+  the WAV server's own port — which only ever resolved when the browser was on
+  the same machine as VoiceBM. Under Ingress it is Home Assistant's origin, and
+  the add-on publishes no port for that server at all, so nothing played. The
+  dashboard now serves recordings itself at `/audio/<path>`, on whatever path
+  the page was loaded from, resolving the same `pending/`, `recordings/` and
+  `<room>/` shapes the WAV server does and refusing anything that escapes them
+  or is not a `.wav`. The published URL's base is configurable with
+  `VOICEBM_AUDIO_BASE_URL` (add-on option `audio_base_url`) for a Home Assistant
+  card that plays the clip straight from the `audio_url` sensor.
+
+- **Dashboard: debug mode is off by default**, and the host and port come from
+  `VOICEBM_DASHBOARD_HOST` / `VOICEBM_DASHBOARD_PORT`. The Flask reloader forked
+  a second process — and therefore a second MQTT client publishing retained
+  state — and its interactive console sat on a page Ingress serves without a
+  further login. Set `VOICEBM_DASHBOARD_DEBUG=1` to get the old behaviour back.
+
+---
+
 ## 2.1 — STT Bridge & dashboard controls
 
 Additive release on top of 2.0. No breaking changes; no migration required

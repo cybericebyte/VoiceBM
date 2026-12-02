@@ -1,0 +1,3 @@
+#!/command/with-contenv bashio
+bashio::log.info "Starting the dashboard (served through Ingress)"
+exec python /app/bin/voicebm_dashboard.py

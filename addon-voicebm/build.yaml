@@ -1,0 +1,14 @@
+# Base images. base-debian rather than base-python (which is Alpine/musl):
+# sherpa-onnx publishes manylinux wheels only, so a musl base has no wheel to
+# install and would have to build ONNX Runtime from source.
+build_from:
+  amd64: ghcr.io/home-assistant/amd64-base-debian:bookworm
+  aarch64: ghcr.io/home-assistant/aarch64-base-debian:bookworm
+
+args:
+  # Which VoiceBM revision to install. An add-on's Docker build context is the
+  # add-on directory alone — it cannot COPY ../VoiceBM/bin — so the image pulls
+  # the source tarball from GitHub instead of duplicating bin/ into this
+  # directory. Pin this to a tag for a release; a branch name tracks that
+  # branch as of build time.
+  VOICEBM_REF: main
